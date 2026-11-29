@@ -1559,6 +1559,61 @@ def test_multi_support_projection_proposal_verifies_and_keeps_negative_guards(tm
     assert no_grant_rep['verified_groups'] == 0
     assert no_grant_rep['rejected_keys_by_reason'] == {'unverified_access_fingerprint': 1}
 
+    # Verify multi-row Sheet1 parent (multiple supports at same binding with varying row_context),
+    # within-unit draft replay (observed_source_key_v1), unknown-applicability extra Gauss support,
+    # and omitted hierarchy_orientation with branch-private Gauss edges all verify cleanly under grants.
+    complex_units = deepcopy([u1, u2])
+    for item in complex_units:
+        owner = item['contributor_id']
+        parent = item['graph']['nodes'][0]
+        # Duplicate the L1 support with a second Sheet1 row_context (simulating parent across multiple rows)
+        # and stamp within-unit draft-replay observed_source_key_v1 markers.
+        row1 = parent['supports'][0]
+        row1['row_context'] = {'id': 'rc1', 'values': {'l1_code': 'P01', 'l2_code': 'C01'},
+                               'value_types': {'l1_code': 'text', 'l2_code': 'text'}}
+        row1['provenance']['columns'] = ['l1_code', 'l1_name', 'l2_code', f"{'attr_a' if owner == 'e1' else 'attr_b'}_col"]
+        row1['provenance']['context_columns'] = ['l1_code', 'l2_code']
+        row1['identity_basis'] = 'observed_source_key_v1'
+        row1['identity_origins'] = [{'id': parent['id'], 'type': parent['type'], 'contributor_id': owner,
+                                     'identity': parent['identity'], 'identity_types': parent['identity_types']}]
+        row1['original_key_values'] = {'l1_code': 'P01'}
+        row2 = deepcopy(row1)
+        row2['row_context'] = {'id': 'rc2', 'values': {'l1_code': 'P01', 'l2_code': 'C02'},
+                               'value_types': {'l1_code': 'text', 'l2_code': 'text'}}
+        row2['source_row_witness'] = {'kind': 'excel_rows_v1', 'snapshot': 'a' * 64, 'rows': [[3, 3]]}
+        parent['supports'].insert(1, row2)
+        # Mark the extra branch-private Gauss support as unknown applicability.
+        parent['supports'][-1]['business_context'] = {'status': 'unknown', 'dimensions': {}}
+        # Omit hierarchy_orientation on the Sheet1 relation while keeping same relation type name.
+        item['graph']['definitions']['relations'][0].pop('hierarchy_orientation', None)
+        item['graph']['definitions']['relations'][0]['type'] = 'sheet_parent'
+        item['graph']['edges'][0]['type'] = 'sheet_parent'
+        item['graph']['edges'][0]['supports'][0]['provenance']['definition'] = 'sheet_parent'
+    complex_granted = attach_runtime_grants(complex_units, cfg, artifacts)
+    complex_analysis = analyze_overlap_patterns(complex_granted)
+    complex_card = next(p for p in complex_analysis.patterns if p['kind'] == 'entity' and p['basis'] == 'same_physical_key'
+                        and p['witness_binding']['key_columns'] == ['l1_code'])
+    complex_align = []
+    for i, m in enumerate(complex_card['members']):
+        r_idx = next(j for j, r in enumerate(m['roles']) if r['end'] == 'source' and r['source_indexes'])
+        complex_align.append({'member_index': i, 'source_index': m['roles'][r_idx]['source_indexes'][0], 'role_index': r_idx})
+    complex_policy, (complex_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), complex_granted, [complex_card],
+        [{'action': 'propose', 'pattern_id': complex_card['pattern_id'], 'alignment': complex_align}])
+    assert complex_rep['verified_groups'] == 1, complex_rep
+    assert complex_rep['verified_groups_by_basis'] == {'same_physical_projection': 1}
+    complex_merged = merge_construction_graphs(complex_granted, merge_policy=complex_policy)
+    assert complex_merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 1
+
+    # Negative guard 4: foreign contributor in identity_origins must still be rejected.
+    bad_origin = deepcopy(complex_granted)
+    bad_origin[1]['graph']['nodes'][0]['supports'][0]['identity_origins'][0]['contributor_id'] = 'foreign_branch'
+    _, (bad_origin_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), bad_origin, [complex_card],
+        [{'action': 'propose', 'pattern_id': complex_card['pattern_id'], 'alignment': complex_align}])
+    assert bad_origin_rep['verified_groups'] == 0
+    assert bad_origin_rep['rejected_keys_by_reason'] == {'unverified_name_or_other_bindings': 1}
+
     # Also verify overlap_binding_evidence retains matching_observed_names for multi-level Sheet1-only families.
     sheet_only = deepcopy(granted)
     for item in sheet_only:

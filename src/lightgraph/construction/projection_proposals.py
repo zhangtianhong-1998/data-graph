@@ -70,10 +70,72 @@ def _cells(node, names):
 
 
 def _own_support(support, owner):
-    return (support.get('contributor_id', owner) == owner and not any(support.get(k) for k in
-            ('inherited_from', 'identity_origins', 'identity_basis', 'identity_decision_refs', 'lookup_matches',
-             'original_key_values')) and all(o.get('contributor_id', owner) == owner
-             for o in support.get('execution_origins', ())))
+    if (support.get('contributor_id', owner) != owner
+            or any(support.get(k) for k in ('inherited_from', 'identity_decision_refs', 'lookup_matches'))
+            or any(o.get('contributor_id', owner) != owner for o in support.get('execution_origins', ()))):
+        return False
+    # Within-unit multi-draft replay (align_draft_nodes) can stamp observed_source_key_v1
+    # alongside same-contributor identity_origins/original_key_values. Keep rejecting any
+    # prior cross-unit/rule/hierarchy identity decision or foreign origin.
+    basis = support.get('identity_basis')
+    if basis is not None and basis != 'observed_source_key_v1':
+        return False
+    origins = support.get('identity_origins')
+    if origins is not None:
+        if basis != 'observed_source_key_v1' or not isinstance(origins, list) or any(
+                not isinstance(o, dict) or o.get('contributor_id', owner) != owner for o in origins):
+            return False
+    if support.get('original_key_values') is not None and basis != 'observed_source_key_v1':
+        return False
+    return True
+
+
+def _binding_projection(node, definition, address, own):
+    """Compare physical row/property projection across all supports for this selected binding."""
+    from .hierarchy_observations import _predicate_terms
+
+    observations = set()
+    col_values = defaultdict(set)
+    driver_types = {}
+    key_pairs = tuple(zip(address[-1], (node['identity'][name] for name in definition['key_names']), strict=True))
+    for support in own:
+        prov = support['provenance']
+        primary = prov.get('label_column')
+        label = support.get('observed_label') or support.get('label')
+        if (not primary or not isinstance(label, str) or not label.strip() or support.get('lookup_matches')
+                or support.get('identity_decision_refs') or prov.get('constant_properties')):
+            return None
+        context = business_context_identity(support)
+        nonnull = set(prov.get('key_columns') or address[-1]) | {primary}
+        observations.add(canonical([support['scope_ref'], sorted(support.get('required_scope_refs', [])),
+                                    context, _predicate_terms(prov.get('predicate'), nonnull),
+                                    sorted(prov.get('scope_columns', [])), primary, label]))
+        row = support.get('row_context') or {}
+        columns = prov.get('property_columns') or {}
+        for prop, values in (support.get('properties') or {}).items():
+            if prop not in columns or not values:
+                return None
+            for val in values:
+                col_values[columns[prop]].add(canonical(val))
+        for column, value in (row.get('values') or {}).items():
+            col_values[column].add(canonical(value))
+        col_values[primary].add(canonical(label))
+        for column, value in key_pairs:
+            token = canonical(value)
+            if col_values[column] and col_values[column] != {token}:
+                return None
+            col_values[column].add(token)
+        for column, kind in (row.get('value_types') or {}).items():
+            if driver_types.setdefault(column, kind) != kind:
+                return None
+    if len(observations) != 1:
+        return None
+    cells = {col: next(iter(vals)) if len(vals) == 1 else canonical(sorted(vals))
+             for col, vals in col_values.items()}
+    for col, kind in driver_types.items():
+        cells[('driver_type', col)] = kind
+    keys = tuple(identity_cell(node, name) for name in definition['key_names'])
+    return (node['type'], canonical(definition_contract(definition)), address, keys, observations.pop()), cells
 
 
 def _source_header(node, columns, address, owner, *, include_label):
@@ -148,11 +210,15 @@ def _record_sheet_role(rows, cells, headers, node, node_key, peer, peer_key, edg
     return True
 
 
-def _same_worksheet_roles(members):
+def _same_worksheet_roles(members, *, use_table_local=False):
     """An Agent-selected ordinary role may vary where the same object is witnessed on the same rows."""
     if not all(m.roles.worksheet for m in members):
         return False
-    residual = [m.roles.physical[1] - m.roles.physical[0] for m in members]
+    residual = [
+        (m.roles.table_local[1] - m.roles.table_local[0]) if (use_table_local and m.roles.table_local)
+        else (m.roles.physical[1] - m.roles.physical[0])
+        for m in members
+    ]
     if any(other != residual[0] for other in residual):
         return False
     headers, cells = {}, defaultdict(list)
@@ -181,12 +247,14 @@ class _RoleWitnesses(NamedTuple):
     shared_identity: tuple | None
     worksheet: list | None
     hierarchy: tuple | None = None
+    table_local: tuple | None = None
 
 
 def _witnesses(node, binding, index, *, compare_shared_identity=False):
     nodes, _, incident, entities, relations = index
     witnessed = set()
     all_roles = set()
+    table_local_roles = set()
     local_roles = set()
     local_witnesses = set()
     registry_roles, registry_witnesses = set(), set()
@@ -235,6 +303,11 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
                 witnessed.add(evidence)
                 local_witnesses.add(local)
             orientation = relation.get('hierarchy_orientation')
+            other_table_cross_family_ordinary = (
+                orientation in (None, 'none') and peer.get('type') != node['type'] and source != _address(binding)[:3]
+            )
+            if not other_table_cross_family_ordinary:
+                table_local_roles.add(evidence)
             is_hierarchy = orientation in ('parent_to_child', 'child_to_parent')
             if selected:
                 selected_hierarchy = selected_hierarchy and is_hierarchy and edge.get('status', 'accepted') == 'accepted'
@@ -246,7 +319,7 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
                 hierarchy_roles.add(h_evidence)
                 if selected:
                     hierarchy_witnesses.add(h_evidence)
-            elif not (orientation in (None, 'none') and peer.get('type') != node['type'] and source != _address(binding)[:3]):
+            elif not other_table_cross_family_ordinary:
                 # Keep same-table or same-family ordinary roles binding; only skip
                 # cross-family ordinary associations on other branch-private tables.
                 hierarchy_roles.add(evidence)
@@ -279,7 +352,8 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
                           (local_witnesses, local_roles) if known_applicability else None,
                           (registry_witnesses, registry_roles) if known_applicability and compare_shared_identity else None,
                           sheet_records if known_applicability else None,
-                          (hierarchy_witnesses, hierarchy_roles) if selected_hierarchy and hierarchy_witnesses else None)
+                          (hierarchy_witnesses, hierarchy_roles) if selected_hierarchy and hierarchy_witnesses else None,
+                          (witnessed, table_local_roles))
 
 
 def _upstream_context(node, index):
@@ -412,7 +486,7 @@ def _observation(node, definition, binding, index, own):
     if (len(names) != len(binding.key_columns) or node.get('identity_domain') != definition.get('identity_domain')
             or node.get('identity_origin', 'row') != 'row' or definition.get('identity_origin', 'row') != 'row'
             or (not (result.sections or result.registries)
-                and any(business_context_identity(s)['status'] == 'unknown' for s in all_supports))
+                and any(business_context_identity(s)['status'] == 'unknown' for s in own))
             or not _node_evidence(node, definition)):
         result.reason = 'unverified_applicability'
         return result
@@ -436,7 +510,7 @@ def _observation(node, definition, binding, index, own):
         contract.pop('identity_domain', None)
         contract['identity_context_keys'] = [names.index(key) for key in definition.get('identity_context_keys') or ()]
         result.registry_contract = canonical([contract, node.get('node_role')])
-    physical = _unique_row_projection({**node, 'supports': own}, definition, _address(binding))
+    physical = _binding_projection(node, definition, _address(binding), own)
     if not physical:
         result.reason = 'conflicting_or_unbound_columns'
         return result
@@ -556,10 +630,13 @@ def _compare_observations(members, physical, *, independent_grants=False):
         shared_role = ((registry or set.intersection(*(m.sections for m in members))) and members[0].roles.shared_identity
                        and all(m.roles.shared_identity == members[0].roles.shared_identity for m in members))
         if not shared_role:
-            if physical and members[0].roles.hierarchy and all(m.roles.hierarchy == members[0].roles.hierarchy for m in members):
+            if (physical and independent_grants and members[0].roles.table_local
+                    and all(m.roles.table_local == members[0].roles.table_local for m in members)):
+                pass
+            elif physical and members[0].roles.hierarchy and all(m.roles.hierarchy == members[0].roles.hierarchy for m in members):
                 basis = 'same_physical_hierarchy_projection'
                 hierarchy_match = True
-            elif physical and _same_worksheet_roles(members):
+            elif physical and _same_worksheet_roles(members, use_table_local=independent_grants):
                 basis = 'same_worksheet_identity_cells'
             else:
                 return 'different_relation_or_neighbor', None
