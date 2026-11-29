@@ -18,6 +18,7 @@ from .fusion import definition_contract
 from .graph_storage import _graph_digest
 from .hierarchy_observations import observation_scope
 from .identity_authority import _global_authorities, source_address
+from .models import COLUMN_IDENTITY_NAMES
 from .observed_identity import _node_evidence, _unique_row_projection, contradictory_qualifiers
 from .overlap_patterns import _blocked_types
 from .relation_assertions import interval_union, support_assertion
@@ -103,20 +104,27 @@ def _binding_projection(node, definition, address, own):
         primary = prov.get('label_column')
         label = support.get('observed_label') or support.get('label')
         if (not primary or not isinstance(label, str) or not label.strip() or support.get('lookup_matches')
-                or support.get('identity_decision_refs') or prov.get('constant_properties')):
+                or support.get('identity_decision_refs')):
             return None
+        constants = prov.get('constant_properties') or {}
         context = business_context_identity(support)
         nonnull = set(prov.get('key_columns') or address[-1]) | {primary}
         observations.add(canonical([support['scope_ref'], sorted(support.get('required_scope_refs', [])),
                                     context, _predicate_terms(prov.get('predicate'), nonnull),
-                                    sorted(prov.get('scope_columns', [])), primary, label]))
+                                    sorted(prov.get('scope_columns', [])), primary, label, constants]))
         row = support.get('row_context') or {}
         columns = prov.get('property_columns') or {}
         for prop, values in (support.get('properties') or {}).items():
-            if prop not in columns or not values:
+            if prop in columns:
+                if not values:
+                    return None
+                for val in values:
+                    col_values[columns[prop]].add(canonical(val))
+            elif prop in constants:
+                if canonical(values) != canonical([constants[prop]]):
+                    return None
+            else:
                 return None
-            for val in values:
-                col_values[columns[prop]].add(canonical(val))
         for column, value in (row.get('values') or {}).items():
             col_values[column].add(canonical(value))
         col_values[primary].add(canonical(label))
@@ -272,7 +280,15 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
         if (relation.get(end + '_type') != node['type'] or relation.get(opposite + '_type') != peer.get('type')
                 or not edge.get('supports')):
             return None
-        peer_key = _cells(peer, entities.get(peer['type'], {}).get('key_names'))
+        is_column_peer = peer.get('identity_origin') == 'physical_column'
+        if is_column_peer:
+            ident = peer.get('identity') or {}
+            peer_key = (tuple(('text', ident[k]) for k in COLUMN_IDENTITY_NAMES)
+                        if set(ident) == set(COLUMN_IDENTITY_NAMES)
+                        and all(isinstance(ident[k], str) and ident[k] for k in COLUMN_IDENTITY_NAMES)
+                        else None)
+        else:
+            peer_key = _cells(peer, entities.get(peer['type'], {}).get('key_names'))
         if not peer_key:
             return None
         for support in edge['supports']:
@@ -280,7 +296,16 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
             own_cols = tuple(p.get(end + '_key_columns', ()))
             peer_cols = tuple(p.get(opposite + '_key_columns', ()))
             source = source_address(p.get('source'))
-            if (not own_cols or len(peer_cols) != len(peer_key) or not source or not support.get('scope_ref')
+            if is_column_peer:
+                meta = p.get('metadata_endpoint') or {}
+                col = meta.get('column') if isinstance(meta, dict) else None
+                if (meta.get('endpoint') != opposite or not isinstance(col, dict)
+                        or any(col.get(k) != peer['identity'].get(k) for k in COLUMN_IDENTITY_NAMES)):
+                    return None
+                peer_cols = ('__metadata_column__', col['column'])
+            elif len(peer_cols) != len(peer_key):
+                return None
+            if (not own_cols or not source or not support.get('scope_ref')
                     or not _own_support(support, binding.contributor_id) or p.get('source_lookup') or p.get('target_lookup')
                     or (support.get('business_context') or {}).get('conflicts')
                     or (support.get('business_context') or {}).get('missing_dimensions')):

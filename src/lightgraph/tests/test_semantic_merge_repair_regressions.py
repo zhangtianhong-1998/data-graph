@@ -1584,6 +1584,53 @@ def test_multi_support_projection_proposal_verifies_and_keeps_negative_guards(tm
         parent['supports'].insert(1, row2)
         # Mark the extra branch-private Gauss support as unknown applicability.
         parent['supports'][-1]['business_context'] = {'status': 'unknown', 'dimensions': {}}
+        # Add identical declared constant_properties on Sheet1 L1 supports (e.g. level='L1').
+        for sup in parent['supports'][:2]:
+            sup['provenance']['constant_properties'] = {'level': 'L1'}
+            sup['properties']['level'] = ['L1']
+        # Attach a built-in metadata_column (physical_column) measure edge on each branch's Gauss table.
+        gauss_tbl = 'fin_1' if owner == 'e1' else 'fin_2'
+        col_node_id = f'{owner}_col'
+        col_ident = {'source_id': 'gauss', 'schema': 'dm', 'table': gauss_tbl, 'column': 'actual_amt'}
+        item['graph']['definitions']['entities'].append({
+            'type': f'{owner}_MeasureColumn', 'key_names': ['source_id', 'schema', 'table', 'column'],
+            'identity_origin': 'physical_column',
+        })
+        item['graph']['definitions']['relations'].append({
+            'type': f'{owner}_measured_by', 'source_type': parent['type'], 'target_type': f'{owner}_MeasureColumn',
+            'hierarchy_orientation': 'none',
+        })
+        item['graph']['nodes'].append({
+            'id': col_node_id, 'type': f'{owner}_MeasureColumn',
+            'identity': col_ident, 'identity_origin': 'physical_column',
+            'label': '实际金额', 'properties': {'physical_column': ['actual_amt']},
+            'supports': [{
+                'scope_ref': 'public', 'contributor_id': owner, 'label': '实际金额',
+                'properties': {'physical_column': ['actual_amt']},
+                'provenance': {
+                    'definition': f'{owner}_MeasureColumn', 'mapping': 0,
+                    'source': {'source_id': 'gauss', 'schema': 'dm', 'table': gauss_tbl},
+                    'columns': ['actual_amt'], 'scope_columns': [], 'source_kind': 'metadata_column',
+                    'evidence_refs': ['e2'],
+                },
+            }],
+        })
+        item['graph']['edges'].append({
+            'id': f'{owner}_m_edge', 'type': f'{owner}_measured_by',
+            'source': parent['id'], 'target': col_node_id,
+            'supports': [{
+                'scope_ref': 'public', 'contributor_id': owner,
+                'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {
+                    'definition': f'{owner}_measured_by', 'mapping': 0,
+                    'source': {'source_id': 'gauss', 'schema': 'dm', 'table': gauss_tbl},
+                    'source_key_columns': ['metriccode'], 'target_key_columns': [],
+                    'columns': ['metriccode', 'actual_amt'], 'scope_columns': [],
+                    'metadata_endpoint': {'endpoint': 'target', 'column': col_ident, 'basis': 'observed_non_null'},
+                    'evidence_refs': ['e2'],
+                },
+            }],
+        })
         # Omit hierarchy_orientation on the Sheet1 relation while keeping same relation type name.
         item['graph']['definitions']['relations'][0].pop('hierarchy_orientation', None)
         item['graph']['definitions']['relations'][0]['type'] = 'sheet_parent'
@@ -1605,7 +1652,18 @@ def test_multi_support_projection_proposal_verifies_and_keeps_negative_guards(tm
     complex_merged = merge_construction_graphs(complex_granted, merge_policy=complex_policy)
     assert complex_merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 1
 
-    # Negative guard 4: foreign contributor in identity_origins must still be rejected.
+    # Negative guard 4: differing constant_properties on Sheet1 must still reject as different_source_or_scope.
+    bad_const = deepcopy(complex_granted)
+    for sup in bad_const[1]['graph']['nodes'][0]['supports'][:2]:
+        sup['provenance']['constant_properties'] = {'level': 'L2'}
+        sup['properties']['level'] = ['L2']
+    _, (bad_const_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), bad_const, [complex_card],
+        [{'action': 'propose', 'pattern_id': complex_card['pattern_id'], 'alignment': complex_align}])
+    assert bad_const_rep['verified_groups'] == 0
+    assert bad_const_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 1}
+
+    # Negative guard 5: foreign contributor in identity_origins must still be rejected.
     bad_origin = deepcopy(complex_granted)
     bad_origin[1]['graph']['nodes'][0]['supports'][0]['identity_origins'][0]['contributor_id'] = 'foreign_branch'
     _, (bad_origin_rep,) = verify_projection_proposals(
