@@ -68,7 +68,7 @@ def test_empty_inline_model_is_compatible_with_agent_file(tmp_path):
     {"llm": {"api_key": CANARY, "timeout_seconds": 0}},
     {"llm": {"api_key": CANARY, "max_output_tokens": 0}},
     {"llm": {"api_key": CANARY, "stream": "invalid"}},
-    {"llm": {"api_key": CANARY, "retries": 2}},
+    {"llm": {"api_key": CANARY, "retries": 6}},
 ])
 def test_invalid_configuration_never_echoes_credentials(tmp_path, settings):
     path = write_config(tmp_path, agent=settings)
@@ -109,8 +109,9 @@ def test_harness_receives_active_settings_and_ignores_retired_loop_controls(tmp_
     config = load_config(write_config(tmp_path, agent={"name": "custom-explorer", "llm": settings}))
     selected = make_model(config)
     for key in ("model", "base_url", "api_key_env", "timeout_seconds", "max_output_tokens",
-                "working_context_tokens", "retries", "max_calls"):
+                "retries", "max_calls"):
         assert getattr(selected, key) == settings[key]
+    assert selected.working_context_tokens is None
     assert selected.max_input_tokens == 9000
     assert not hasattr(selected, "max_tokens") and not hasattr(selected, "max_discovery_steps")
     assert CANARY not in repr(selected)

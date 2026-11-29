@@ -27,7 +27,7 @@ def test_native_mcp_deadline_survives_heartbeats_and_waits_for_writer_cleanup(mo
     dependency = client_package / 'node_modules' / '@modelcontextprotocol' / 'client' / 'package.json'
     if node is None or not dependency.is_file():
         pytest.skip('run scripts/bootstrap_harness.py to install the native MCP client')
-    assert json.loads(dependency.read_text(encoding='utf-8'))['version'] == '2.0.0'
+    assert json.loads(dependency.read_text(encoding='utf-8'))['version'].startswith('2.')
 
     # Shorten the heartbeat interval, not the real SDK deadline implementation.
     # Observe bytes sent by the native response without replacing Node fetch.

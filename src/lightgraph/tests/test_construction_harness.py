@@ -19,24 +19,46 @@ def options(**changes):
     return HarnessOptions(model="local-model", base_url="http://127.0.0.1:9/v1", **changes)
 
 
-def test_profile_is_domain_only_and_uses_working_target(tmp_path):
+def test_profile_is_domain_only_and_uses_native_dsh_compaction_defaults(tmp_path):
     patch = profile_patch(tmp_path / "config.yaml", tmp_path, options(),
-                          ("sdk-app-startup", "persistent-bash", "surprise-web-tool", "system-prompt"))
-    assert {p["id"] for p in patch if p.get("disabled")} == {"persistent-bash", "surprise-web-tool"}
+                          ("sdk-app-startup", "persistent-bash", "surprise-web-tool",
+                           "tool-fs", "image-offload", "token-meter", "compaction-basic",
+                           "tool-registry-native", "session-checkpoint-policy", "system-prompt"))
+    assert {p["id"] for p in patch if p.get("disabled")} == {
+        "persistent-bash", "surprise-web-tool", "tool-fs", "image-offload"}
+    # Default 1M window preserves untouched DSH native compaction (80% threshold, 16% retain, auto: true)
+    # and native retryPolicy (5 retries), without inserting duplicate token-meter/compaction-basic rows.
+    assert not any(p.get("id") == "compaction-basic" for p in patch if "insert" not in p)
     plugins = {p["id"]: p for p in patch[-1]["insert"]}
+    assert "graph-token-meter" not in plugins and "graph-compaction" not in plugins
     skill = plugins["graph-skill-filesystem"]["config"]
     assert skill["includeDefaultRoots"] is False
     assert Path(skill["customSkillDirs"][0]).parts[-2:] == ("construction", "skills")
-    compaction = plugins["graph-compaction"]["config"]
-    assert compaction["thresholdRatio"] * (1048576 + 65536) == 32768
-    assert compaction["retainTokens"] < 32768
     retention = plugins['graph-context-retention']['config']
-    assert retention['maxPayloadTokens'] == 4096
-    assert plugins['graph-tool-pruner']['config']['thresholdChars'] > 4096 * 4
+    assert retention['maxPayloadTokens'] == 16384
+    assert plugins['graph-tool-pruner']['config']['thresholdChars'] > 16384 * 4
+    assert plugins['graph-context-contract']['config']['summaryMaxTokens'] == 65536
     provider = plugins["graph-provider"]["config"]["providers"]["graph-model"]
     assert provider["api"] == "openai-completions"
     assert provider["timeoutMs"] == 800000
-    assert provider["retryPolicy"]["maxRetries"] == 1
+    assert "retryPolicy" not in provider
+
+    # Narrow windows clamp only headroomTokens/maxTokens so DSH 80%/16% ratios never fail config validation.
+    narrow_patch = profile_patch(tmp_path / "config.yaml", tmp_path,
+                                 options(max_input_tokens=122880, max_output_tokens=8192, retries=0))
+    narrow_compaction = next(p["config"] for p in narrow_patch if p.get("id") == "compaction-basic")
+    assert "thresholdRatio" not in narrow_compaction and "retainRatio" not in narrow_compaction
+    assert narrow_compaction["headroomTokens"] == 8192
+    narrow_provider = next(p for p in narrow_patch[-1]["insert"] if p["id"] == "graph-provider")
+    assert narrow_provider["config"]["providers"]["graph-model"]["retryPolicy"] == {
+        "mode": "normal", "maxRetries": 0}
+
+    # Explicit working_context_tokens remains an internal/test seam for deterministic compaction tests.
+    override_patch = profile_patch(tmp_path / "config.yaml", tmp_path, options(working_context_tokens=32768))
+    override_compaction = next(p["config"] for p in override_patch if p.get("id") == "compaction-basic")
+    assert override_compaction["auto"] is True
+    assert override_compaction["thresholdRatio"] * (1048576 + 65536) == 32768
+    assert override_compaction["retainTokens"] == 8192
 
 
 def test_secrets_are_not_written_into_profile(tmp_path, monkeypatch):
@@ -152,7 +174,7 @@ import { apply } from MODULE
 const hooks = new Map()
 let guard
 const ctx = { on: (name, fn) => hooks.set(name, fn), tokenMeter: {estimateMessage:()=>0}, tools: {
-  guard: fn => { guard = fn }, schemas: () => [
+  guard: fn => { guard = fn }, getAll: () => [
     { name: 'mcp__graph__describe_sources' }, { name: 'bash' }, { name: 'skill' }]
 } }
 apply(ctx, { maxCalls: 2, maxRunSeconds: 60, output: OUTPUT })

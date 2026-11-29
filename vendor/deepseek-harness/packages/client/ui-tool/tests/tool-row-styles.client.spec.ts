@@ -1,9 +1,4 @@
-/**
- * The one-line contract of the ToolRow summary line as CSS text. jsdom has no
- * layout, so the rendering specs (chat-tool-row.spec.tsx) can pin which spans
- * exist but not whether a narrow row still fits on one line; these read the
- * declarations the layout depends on.
- */
+/** Consumer-local command wrapping and collapsed summary declarations; jsdom has no layout. */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -12,14 +7,30 @@ const css = readFileSync(fileURLToPath(new URL('../src/client/tool/components/To
 /** Declarations only: the sheet's prose names the properties it explains. */
 const declarationText = css.replace(/\/\*[\s\S]*?\*\//g, ' ')
 
-function declarations(selector: string): string[] {
+function declarations(selector: string, sheet = declarationText): string[] {
   // Anchored at a rule boundary: an unanchored match would silently read a
   // compound rule that merely contains the selector (`.root:hover .summarySuffix`)
   // if one ever lands above the base rule.
-  const rule = new RegExp(`(?:^|\\})\\s*\\${selector}\\s*\\{([^{}]*)\\}`).exec(declarationText)
-  if (rule === null) throw new Error(`ToolRow.module.css has no \`${selector}\` rule`)
+  const rule = new RegExp(`(?:^|\\})\\s*\\${selector}\\s*\\{([^{}]*)\\}`).exec(sheet)
+  if (rule === null) throw new Error(`Stylesheet has no \`${selector}\` rule`)
   return (rule[1] ?? '').split(';').map(part => part.trim()).filter(Boolean)
 }
+
+describe('expanded command wrapping', () => {
+  it.each([
+    ['../src/client/tool/toolviews/bash-sample.module.css', '.terminal', '--dsl-terminal-command-whitespace'],
+    ['../src/client/tool/toolviews/bash-sample.module.css', '.commandInput', '--dsl-command-whitespace'],
+    ['../src/client/tool/components/ToolRow.module.css', '.terminalBody', '--dsl-terminal-command-whitespace'],
+  ] as const)('%s opts %s into command wrapping only', (path, selector, property) => {
+    const sheet = readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    expect(declarations(selector, sheet)).toContain(`${property}: pre-wrap`)
+    expect(sheet).not.toContain('--dsl-terminal-line-whitespace')
+    expect(declarations('.summary', sheet)).toEqual(expect.arrayContaining([
+      'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis',
+    ]))
+  })
+})
 
 describe('ToolRow.module.css summary line', () => {
   it.each([
@@ -67,5 +78,31 @@ describe('ToolRow.module.css summary line', () => {
         'line-height: calc(24px + var(--dsh-content-font-delta, 0px))',
       ]))
     }
+  })
+})
+
+describe('ProgramCallRow.module.css header line', () => {
+  const sheet = readFileSync(fileURLToPath(new URL('../src/client/tool/components/ProgramCallRow.module.css', import.meta.url)), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+
+  it('truncates the description and never the sub-call count or the settled state', () => {
+    // The description and its detail share one line. A detail that could shrink would
+    // lose width in proportion to its text, which clips a short state beside a long description.
+    expect(declarations('.root .description', sheet)).toEqual(expect.arrayContaining([
+      'flex: 0 1 auto', 'min-width: 0', 'overflow: hidden', 'text-overflow: ellipsis', 'white-space: nowrap',
+    ]))
+    expect(declarations('.detail', sheet)).toEqual(expect.arrayContaining(['flex: none', 'white-space: nowrap']))
+  })
+})
+
+describe('ToolCallTree.module.css current sub-call row', () => {
+  const sheet = readFileSync(fileURLToPath(new URL('../src/client/tool/ToolCallTree.module.css', import.meta.url)), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+
+  it('clips the row to the height of one disclosure row', () => {
+    // The dispatched view owns its own markup, so the container bounds what a collapsed program call shows.
+    expect(declarations('.currentSubCall', sheet)).toEqual(expect.arrayContaining([
+      'overflow: hidden', 'height: calc(24px + var(--dsh-content-font-delta, 0px))',
+    ]))
   })
 })

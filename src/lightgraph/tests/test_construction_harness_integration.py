@@ -25,6 +25,14 @@ pytestmark = pytest.mark.skipif(os.environ.get("LIGHTGRAPH_TEST_HARNESS") != "1"
                                 reason="real kernel smoke requires scripts/bootstrap_harness.py")
 
 
+def _message_text(message):
+    """Extract text from OpenAI Chat Completions wire messages (str or content-part list)."""
+    content = message.get("content", "")
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return content if isinstance(content, str) else ""
+
+
 def test_native_request_clips_large_arguments_and_history_reads_before_threshold(tmp_path):
     """Observe HTTP messages and immutable traces through the real native loop."""
     from lightgraph.construction.mcp_server import serve_local_tools
@@ -64,17 +72,17 @@ def test_native_request_clips_large_arguments_and_history_reads_before_threshold
             if count == 1:
                 delta = function_call('mcp__graph__save_graph_draft', {'draft_id': 'fixture-draft', 'yaml_text': huge_yaml})
             elif count == 2:
-                records = [json.loads(m['content']) for m in request['messages']
-                           if m['role'] == 'user' and 'historical_tool_exchange' in m.get('content', '')]
+                records = [json.loads(_message_text(m)) for m in request['messages']
+                           if m['role'] == 'user' and 'historical_tool_exchange' in _message_text(m)]
                 refs.update(records[-1]['original_event'])
                 delta = function_call('session_event_read', {'seq': refs['seq']})
             elif count == 3:
                 delta = function_call('session_event_read_page', {'seq': refs['seq'], 'offset': 0})
             elif count == 4:
-                page_values.append(json.loads(request['messages'][-1]['content']))
+                page_values.append(json.loads(_message_text(request['messages'][-1])))
                 delta = function_call('session_event_read_page', {'seq': refs['seq'], 'offset': page_values[-1]['next_offset']})
             else:
-                page_values.append(json.loads(request['messages'][-1]['content']))
+                page_values.append(json.loads(_message_text(request['messages'][-1])))
                 respond(self, {'role': 'assistant', 'content': 'Saved once; inspected bounded historical fragments.'}, 'stop')
                 return
             respond(self, delta, 'tool_calls')
@@ -139,8 +147,9 @@ def test_native_pressure_compaction_preserves_bounded_result_json(tmp_path):
             if 'Graph checkpoint rules:' in json.dumps(request['messages'][-1]):
                 summary_requests.append(request)
                 for message in request['messages']:
-                    if message['role'] == 'tool' and 'pressure-ref' in message['content']:
-                        checked.append(json.loads(message['content']))
+                    text = _message_text(message)
+                    if message['role'] == 'tool' and 'pressure-ref' in text:
+                        checked.append(json.loads(text))
                 respond(self, {'role': 'assistant', 'content':
                     'Observed tool outputs refer to result:pressure-ref; coverage remains incomplete and 8 pages unread.'}, 'stop')
                 return
@@ -210,8 +219,8 @@ def test_native_completed_batch_has_one_bounded_request_record(tmp_path):
                 environment={'GRAPH_TEST_TOKEN': token, 'OPENAI_API_KEY': 'local-test-only'})
         assert result['finish_reason'] == 'completed', result
         assert len(requests) == 2 and len(calls) == len(set(calls)) == 20
-        record_text = next(message['content'] for message in requests[1]['messages']
-                           if message['role'] == 'user' and 'historical_tool_exchange' in message['content'])
+        record_text = next(_message_text(message) for message in requests[1]['messages']
+                           if message['role'] == 'user' and 'historical_tool_exchange' in _message_text(message))
         # Native text heuristic uses UTF-16 units/4 plus 8 framing tokens.
         assert (len(record_text.encode('utf-16-le')) // 2 + 3) // 4 + 8 <= 4096
         record = json.loads(record_text)
@@ -740,9 +749,9 @@ def test_real_kernel_drives_yaml_validation_and_publication(tmp_path, monkeypatc
         skill = skill_path.read_text(encoding="utf-8").rstrip()
         assert len(model_messages) == len(calls)
         for messages in model_messages:
-            system_text = "\n".join(m["content"] for m in messages if m["role"] == "system")
+            system_text = "\n".join(_message_text(m) for m in messages if m["role"] == "system")
             assert system_text.count(skill) == 1
-            user_text = "\n".join(m["content"] for m in messages if m["role"] == "user")
+            user_text = "\n".join(_message_text(m) for m in messages if m["role"] == "user")
             assert config.goal.purpose in user_text
             assert skill not in user_text
             assert '<skill_content name="build-graph">' not in user_text

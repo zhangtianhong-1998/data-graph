@@ -6,7 +6,7 @@ from lightgraph.errors import LightGraphError
 from lightgraph.runtime.config import AgentConfig, ModelConfig
 
 LIMIT_FIELDS = frozenset({'max_calls', 'max_prompt_tokens', 'max_output_tokens', 'timeout_seconds',
-    'context_window_tokens', 'working_context_tokens'})
+    'context_window_tokens'})
 
 
 def read_model_limits(workspace, pid):

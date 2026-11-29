@@ -64,7 +64,7 @@ def test_effective_options_preserve_tokens_timeout_calls_and_window(tmp_path, mo
     assert selected.max_input_tokens == 1048576
     assert selected.max_output_tokens == 65536
     assert selected.timeout_seconds == 600
-    assert selected.working_context_tokens == 32768
+    assert selected.working_context_tokens is None
     assert selected.max_calls == 2**53 - 1
     assert selected.max_run_seconds == 120
     assert selected.dsh_bin == '/explicit/runtime'

@@ -27,19 +27,22 @@ def test_roundtrip_preserves_legacy_settings_without_using_them_as_harness_guard
         working_context_tokens=24576)
     selected = runtime_options(RunConfig.model_validate_json(run.model_dump_json()))
     assert selected.max_input_tokens == 1048576 and selected.max_output_tokens == 65536
-    assert selected.working_context_tokens == 24576 and selected.max_calls == 240
+    # Legacy working_context_tokens round-trips on RunConfig but never overrides DSH's native 80% compaction.
+    assert run.resolved_model.working_context_tokens == 24576
+    assert selected.working_context_tokens is None and selected.max_calls == 240
     assert not hasattr(selected, "max_tokens") and not hasattr(selected, "max_prompt_bytes")
     profile = profile_patch(tmp_path / "config.yaml", tmp_path, selected)
+    assert not any(p.get("id") == "compaction-basic" for p in profile if "insert" not in p)
     budget = next(p for p in profile[-1]["insert"] if p["id"] == "graph-run-budget")["config"]
     assert budget["maxInputTokens"] == 1048576
     with pytest.raises(ValidationError, match="context_window_must_exceed_output_reservation"):
         config(context_window_tokens=4096, max_output_tokens=4096)
 
 
-def test_disabling_input_guard_and_proactive_compaction_are_independent(tmp_path):
+def test_disabling_input_guard_keeps_native_dsh_auto_compaction(tmp_path):
     selected = runtime_options(config(max_prompt_tokens=None, context_window_tokens=None,
                                       working_context_tokens=None))
     profile = profile_patch(tmp_path / "config.yaml", tmp_path, selected)
     plugins = {p["id"]: p["config"] for p in profile[-1]["insert"] if "config" in p}
     assert plugins["graph-run-budget"]["maxInputTokens"] is None
-    assert plugins["graph-compaction"]["auto"] is False
+    assert not any(p.get("id") == "compaction-basic" for p in profile if "insert" not in p)

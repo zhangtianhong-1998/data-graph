@@ -17,10 +17,7 @@ llm:
   max_prompt_tokens: 1048576
   max_output_tokens: 65536
   context_window_tokens: 1114112
-  # Active context is compacted before the hard limit; full history stays on disk.
-  # null disables automatic compaction. Input/context null disables its input cap.
-  working_context_tokens: 32768
-  retries: 1
+  # Automatic compaction (80% threshold) and transient request retries use native DSH defaults.
   # Counts physical model requests, including retries and compaction summaries.
   # null removes this call cap; zero prevents model calls. No cumulative token cap.
   max_calls: 240

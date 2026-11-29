@@ -92,8 +92,7 @@ def draft_sql(config, context, key=None):
     prompt = json.dumps(context, ensure_ascii=False, separators=(',', ':'))
     limit = prompt_token_limit(model)
     content = prompt + _INSTRUCTIONS
-    if ((limit is not None and estimate_tokens(content) + 128 > limit)
-            or (model.max_prompt_bytes is not None and len(content.encode('utf-8')) > model.max_prompt_bytes)):
+    if limit is not None and estimate_tokens(content) + 128 > limit:
         raise LightGraphError('sql_preview_context_too_large')
     options = resolved_options(runtime_options(config))
     timeout = min(options.timeout_seconds, options.max_run_seconds)
@@ -137,8 +136,6 @@ def draft_sql(config, context, key=None):
                 raise LightGraphError('sql_preview_timeout') from None
             if result.finish_reason != 'completed':
                 raise LightGraphError('sql_preview_model_failed')
-            if model.max_response_bytes and len(result.final_response.encode('utf-8')) > model.max_response_bytes:
-                raise LightGraphError('sql_preview_invalid_output')
             return _sql_result(result.final_response, catalogs)
         except LightGraphError:
             raise

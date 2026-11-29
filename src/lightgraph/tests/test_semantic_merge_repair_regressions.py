@@ -1115,7 +1115,17 @@ def test_read_material_draft_and_document_never_double_wrap_and_context_limits_s
     from lightgraph.construction.workspace import dump_yaml, safe_load_yaml
     from lightgraph.tests.test_construction_tools import config_for, draft
 
-    # 1) Scaling working_context_tokens > 32768 scales payload, retainTokens, and result_token_limit.
+    # 1) Default Harness leaves DSH native 80% compaction intact and scales result_token_limit from prompt window.
+    default_opts = HarnessOptions(model='local-model', base_url='http://127.0.0.1:9/v1')
+    default_patch = profile_patch(tmp_path / 'config.yaml', tmp_path, default_opts)
+    assert not any(p.get('id') == 'compaction-basic' for p in default_patch if 'insert' not in p)
+    default_plugins = {p['id']: p for p in default_patch[-1]['insert']}
+    assert default_plugins['graph-context-retention']['config']['maxPayloadTokens'] == 16384
+    cfg_default = config_for(tmp_path)
+    cfg_default.model.working_context_tokens = 32768  # Legacy field must not strangle active result budget.
+    assert result_token_limit(cfg_default.resolved_model) == 16384
+
+    # Explicit working_context_tokens test seam & prompt-window scaling remain exact.
     for target, exp_payload, exp_retain, exp_result in [
         (32768, 4096, 8192, 4096),
         (65536, 8192, 16384, 8192),
@@ -1124,10 +1134,11 @@ def test_read_material_draft_and_document_never_double_wrap_and_context_limits_s
         opts = HarnessOptions(model='local-model', base_url='http://127.0.0.1:9/v1', working_context_tokens=target)
         patch = profile_patch(tmp_path / 'config.yaml', tmp_path, opts)
         plugins = {p['id']: p for p in patch[-1]['insert']}
+        compaction = next(p['config'] for p in patch if p.get('id') == 'compaction-basic')
         assert plugins['graph-context-retention']['config']['maxPayloadTokens'] == exp_payload
-        assert plugins['graph-compaction']['config']['retainTokens'] == exp_retain
+        assert compaction['retainTokens'] == exp_retain
         cfg = config_for(tmp_path)
-        cfg.model.working_context_tokens = target
+        cfg.model.max_prompt_tokens = target
         assert result_token_limit(cfg.resolved_model) == exp_result
 
     # 2) bounded_call('read_material', 'draft:...' / 'document:...') never double-wraps into result:<sha256>.

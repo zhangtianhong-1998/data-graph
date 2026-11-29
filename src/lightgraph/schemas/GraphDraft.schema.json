@@ -235,6 +235,15 @@
           "title": "Identity Evidence Refs",
           "type": "array"
         },
+        "identity_explanations": {
+          "description": "Source-bound interpretations of fully read business text. Bind the complete ordered key and quoted semantic roles to an exact issued reference; contrary/local numbering remains separate.",
+          "items": {
+            "$ref": "#/$defs/IdentityExplanation"
+          },
+          "maxItems": 128,
+          "title": "Identity Explanations",
+          "type": "array"
+        },
         "identity_context_keys": {
           "description": "For scoped identities, the subset of key_names within which the rest of the key is unique. Include these parts in mapping keys and relation endpoint keys.",
           "items": {
@@ -460,6 +469,83 @@
         "key_columns"
       ],
       "title": "EntityMapping",
+      "type": "object"
+    },
+    "IdentityExplanation": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_ref": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Evidence Ref",
+          "type": "string"
+        },
+        "quote": {
+          "description": "An exact, continuous quotation from the fully read applicable document section.",
+          "maxLength": 8000,
+          "minLength": 1,
+          "title": "Quote",
+          "type": "string"
+        },
+        "source_id": {
+          "minLength": 1,
+          "title": "Source Id",
+          "type": "string"
+        },
+        "schema": {
+          "default": "public",
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "minLength": 1,
+          "title": "Table",
+          "type": "string"
+        },
+        "key_columns": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Key Columns",
+          "type": "array"
+        },
+        "key_roles": {
+          "description": "Ordered semantic key roles explicitly named in the quotation, including every identity qualifier.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Key Roles",
+          "type": "array"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The identifier-system edition stated in the text, if any; not the document file revision.",
+          "title": "Version"
+        }
+      },
+      "required": [
+        "evidence_ref",
+        "quote",
+        "source_id",
+        "table",
+        "key_columns",
+        "key_roles"
+      ],
+      "title": "IdentityExplanation",
       "type": "object"
     },
     "MetadataColumnMapping": {

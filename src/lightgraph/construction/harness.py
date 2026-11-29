@@ -34,11 +34,11 @@ class HarnessOptions:
     api_key_env: str = "OPENAI_API_KEY"
     max_input_tokens: int | None = 1048576
     max_output_tokens: int = 65536
-    working_context_tokens: int | None = 32768
+    working_context_tokens: int | None = None
     timeout_seconds: float = 800
     max_calls: int = 2000
     max_run_seconds: float = 60000
-    retries: int = 1
+    retries: int | None = None
     include_stream_usage: bool = True
     dsh_bin: str | None = None
     sdk_source: str | None = None
@@ -72,8 +72,9 @@ class HarnessOptions:
         for name in (self.api_key_env,):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                 raise ValueError("invalid credential environment reference")
-        if isinstance(self.retries, bool) or not isinstance(self.retries, int) or self.retries < 0:
-            raise ValueError("retries must be a nonnegative integer")
+        if self.retries is not None and (
+                isinstance(self.retries, bool) or not isinstance(self.retries, int) or self.retries < 0):
+            raise ValueError("retries must be a nonnegative integer or null")
         if not isinstance(self.include_stream_usage, bool):
             raise ValueError("include_stream_usage must be boolean")
 
@@ -114,9 +115,11 @@ def resolved_options(options: HarnessOptions) -> HarnessOptions:
 
 SDK_CORE_IDS = frozenset({"sdk-app-startup", "sdk-jsonrpc-server", "deepseek-llm-api-extensions",
         "session-log-deepseek", "plugin-package-inventory-deepseek", "sandbox",
-        "session-projection", "sandbox-policy", "subprocess", "timer", "llm", "session",
-        "session-title", "system-prompt", "tools", "agent", "llm-retry",
-        "jobs", "agent-loop", "sessions", "working-directory", "filesystem", "attachment-local"})
+        "session-projection", "token-meter", "compaction-basic", "sandbox-policy",
+        "subprocess", "timer", "llm", "session", "session-title", "system-prompt",
+        "tools", "tool-registry-native", "agent", "llm-retry", "jobs", "agent-loop",
+        "sessions", "session-checkpoint-policy", "working-directory", "filesystem",
+        "attachment-local"})
 
 
 def model_provider(options: HarnessOptions) -> dict:
@@ -129,10 +132,12 @@ def model_provider(options: HarnessOptions) -> dict:
                    "supportsUsageInStreaming": options.include_stream_usage},
         "timeoutMs": int(options.timeout_seconds * 1000),
         "streamIdleTimeoutMs": int(options.timeout_seconds * 1000),
-        "retryPolicy": {"mode": "normal", "maxRetries": options.retries},
         "models": [{"id": options.model, "name": options.model, "input": ["text"],
                     "contextWindow": capacity, "maxTokens": options.max_output_tokens}],
     }
+    # Omit retryPolicy by default so DSH applies its native policy (5 retries + exponential backoff).
+    if options.retries is not None:
+        route["retryPolicy"] = {"mode": "normal", "maxRetries": options.retries}
     return {"id": "graph-provider", "name": "@deepseek-ai/dsh-llm-pi-ai",
             "config": {"providers": {"graph-model": route}}}
 
@@ -156,6 +161,30 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
     target = min(options.working_context_tokens or input_capacity, input_capacity)
     payload_tokens = (min(16384, max(4096, target // 8)) if target > 32768
                       else min(4096, max(512, target // 4)))
+    compaction_override: dict[str, object] = {}
+    if options.working_context_tokens is not None:
+        # Internal/test override for deterministic compaction triggers.
+        compaction_override = {
+            "auto": True,
+            "thresholdRatio": target / capacity,
+            "headroomTokens": 0,
+            "retainTokens": min(32768, max(1, target // 4)),
+            "maxTokens": min(max(1024, target // 4), 8192, options.max_output_tokens),
+        }
+    else:
+        # Preserve DSH's native compaction-basic defaults (auto: true, 80% threshold,
+        # 16% retainRatio, 65536 headroomTokens). Only narrow windows that cannot fit
+        # DSH's 65536 headroom or smaller output caps adjust headroomTokens/maxTokens.
+        native_headroom = 65536
+        if input_capacity - native_headroom < min(int(capacity * 0.8), int(input_capacity * 0.8)):
+            headroom = min(native_headroom, options.max_output_tokens, input_capacity // 5)
+            compaction_override["headroomTokens"] = headroom
+            if headroom == 0 or options.max_output_tokens < headroom:
+                compaction_override["maxTokens"] = max(1, min(options.max_output_tokens, headroom or 1))
+        elif options.max_output_tokens < native_headroom:
+            compaction_override["maxTokens"] = options.max_output_tokens
+    summary_max_tokens = (options.max_output_tokens if options.working_context_tokens is None
+                          else min(max(1024, target // 2), 16384, options.max_output_tokens))
     mcp_config = None
     if mcp_url is not None:
         from urllib.parse import urlsplit
@@ -178,18 +207,11 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
             "includeDefaultRoots": False, "watch": False,
             "customSkillDirs": [str(Path(__file__).parent / "skills")]}),
         row("graph-skill-tool", "tool-skill"),
-        row("graph-token-meter", "token-meter"),
         # The native fallback must not slice JSON already admitted by the
         # token-based retention hook. Its fixed meter prices text at 4 UTF-16
         # units/token; this character fence is only a secondary safety net.
         row("graph-tool-pruner", "compaction-tool-result-pruner", {
             "thresholdChars": max(8192, payload_tokens * 4 + 64)}),
-        row("graph-compaction", "compaction-basic", {
-            "auto": options.working_context_tokens is not None,
-            "thresholdRatio": target / capacity, "headroomTokens": 0,
-            "retainTokens": min(32768, max(1, target // 4)),
-            "maxTokens": min(max(1024, target // 4), 8192, options.max_output_tokens),
-            "compactionRetries": options.retries, "maxOverflowRetries": 1}),
         row("graph-session-query", "session-query-sqlite", {
             "path": str(home / "session-index.sqlite"), "openAt": "first-search"}),
         row("graph-session-query-tool", "tool-session-query"),
@@ -198,7 +220,7 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
         *([row("graph-domain-tools", "mcp-client", mcp_config)] if mcp_config is not None else []),
         {"id": "graph-context-contract", "name": str(assets / "context-contract.mjs"),
          "config": {"goal": goal,
-                    "summaryMaxTokens": min(max(1024, target // 2), 16384, options.max_output_tokens),
+                    "summaryMaxTokens": summary_max_tokens,
                     "skillPath": str(Path(__file__).parent / "skills/build-graph/SKILL.md")}},
         {"id": "graph-run-budget", "name": str(assets / "run-budget.mjs"),
          "config": {"maxCalls": options.max_calls,
@@ -210,10 +232,12 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
                     "output": str(home / "budget.yaml")}},
     ]
     disabled = sorted(set(base_ids) - SDK_CORE_IDS) if base_ids else (
-            "persistent-bash", "persistent-pwsh", "terminal-bash", "terminal-pwsh",
-            "llm-deepseek")
+            "deepseek-auth", "image-offload", "llm-deepseek", "mcp-resources",
+            "persistent-bash", "persistent-pwsh", "pty", "terminal-bash",
+            "terminal-pwsh", "tool-fs")
     return [
         *[{"id": name, "disabled": True} for name in disabled],
+        *([{"id": "compaction-basic", "config": compaction_override}] if compaction_override else []),
         {"id": "system-prompt", "config": {
             "includeHarnessIdentity": False, "includeRuntimeContext": False,
             "personaPrefix": "You construct a graph for the user's stated goal using the pinned build-graph instructions. "

@@ -86,11 +86,12 @@ class ModelConfig(StrictModel):
         description="Optional estimated input token cap, including tool schemas; independent of byte limits.")
     context_window_tokens: int | None = Field(default=None, gt=0,
         description="Optional combined input/output token window; max_output_tokens is reserved from it.")
-    working_context_tokens: int | None = Field(default=32768, gt=0,
-        description="Harness working-context target; null disables automatic compaction including overflow recovery. Token-meter estimates are calibrated from provider usage.")
+    working_context_tokens: int | None = Field(default=None, gt=0,
+        description="Legacy soft-window setting retained for configuration migration; not applied by Harness. DSH manages automatic compaction natively at its default 80% threshold.")
     max_response_bytes: int | None = Field(default=None, gt=0,
         description="Legacy response-byte guard retained for configuration migration; not applied by Harness.")
-    retries: int = Field(default=1, ge=0, le=1)
+    retries: int | None = Field(default=None, ge=0, le=5,
+        description="Optional model-request retry override; null uses the native DSH retry policy (5 retries with exponential backoff).")
 
     @model_serializer(mode='wrap')
     def serialize_options(self, handler):

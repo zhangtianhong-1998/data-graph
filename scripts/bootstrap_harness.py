@@ -35,11 +35,15 @@ def main() -> int:
     node = shutil.which("node")
     pnpm = shutil.which("pnpm")
     if not node or not pnpm or not (vendor / "pnpm-lock.yaml").is_file():
-        parser.error("需要 Node.js 22.19+/24+、pnpm 和仓库内 vendor/deepseek-harness")
+        parser.error("需要 Node.js 24.9+（推荐 24.22.3+ / 26.13.1+）、pnpm 和仓库内 vendor/deepseek-harness")
     node_version = subprocess.check_output([node, "--version"], text=True).strip()
     match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", node_version)
-    if not match or not (int(match[1]) >= 24 or (int(match[1]) == 22 and int(match[2]) >= 19)):
-        parser.error("Node.js 版本不满足已锁定内核要求")
+    if not match or not (int(match[1]) > 24 or (int(match[1]) == 24 and int(match[2]) >= 9)):
+        parser.error("Node.js 版本不满足已锁定内核要求（最低要求 Node.js 24.9+）")
+    ver = (int(match[1]), int(match[2]), int(match[3]))
+    if not ((ver[0] == 24 and ver >= (24, 22, 3)) or ver >= (26, 13, 1)):
+        print(f"提示：当前 Node.js 为 {node_version}，上游 DSH engines.node 推荐 ^24.22.3 || >=26.13.1（含内置 undici 安全修复）。",
+              file=sys.stderr)
     expected = json.loads((vendor / "package.json").read_text())["packageManager"].split("@", 1)[1]
     env = {**os.environ, "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
     command = pnpm_command(node, pnpm)

@@ -1270,7 +1270,7 @@ onUnmounted(() => { generation++; detailController?.abort(); pollController?.abo
 <div class="actions"><button class="btn" :disabled="locked || agentLimitsLoading" @click="useDefaultLimits">使用默认额度</button><span class="field-hint">填入默认值后点击保存。已有配置不会自动覆盖。</span></div>
 <p class="field-hint">配置保存成功后，下一次启动立即使用新值，无需重启服务。运行中的任务使用启动时的配置。</p>
 <details class="optional-model-settings"><summary>更多上下文选项</summary><div class="field"><label for="model-context-tokens">模型总上下文窗口（tokens，可选）</label><input id="model-context-tokens" type="number" min="1" step="1" :value="limitModel.context_window_tokens ?? ''" :disabled="locked || agentLimitsLoading" placeholder="留空不额外限制" @input="setModelLimit('context_window_tokens', $event)"/><p class="field-hint">同时设置时，输入上限取“最大输入”与“总窗口减最大输出”中的较小值。</p></div>
-<p class="field-hint">工作上下文默认在约 32768 tokens 时自动压缩，完整会话仍保留。此阈值与最大输入额度分别生效。</p></details>
+<p class="field-hint">工作上下文由 DSH 内核按默认 80% 窗口阈值自动压缩，完整会话仍保留；此机制与最大输入额度协同生效。</p></details>
 <p class="field-hint" data-testid="effective-input-tokens">当前有效输入限制：{{ effectiveInputTokens === null ? '未额外设置' : `${effectiveInputTokens} tokens` }}。</p>
 <p class="field-hint">模型输入、返回及工具结果保留在本地，供排查与恢复使用；运行后需手动清理。</p>
 <button v-if="!traceRecording" class="btn" :disabled="locked" @click="traceRecording = true">启用运行轨迹</button>

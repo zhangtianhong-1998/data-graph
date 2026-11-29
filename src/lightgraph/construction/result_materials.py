@@ -46,14 +46,10 @@ def token_size(value) -> int:
 
 
 def result_token_limit(model) -> int:
-    working = getattr(model, "working_context_tokens", None)
-    cap = (min(MAX_RESULT_TOKENS, max(DEFAULT_RESULT_TOKENS, working // 8))
-           if working is not None else DEFAULT_RESULT_TOKENS)
-    limits = [cap]
-    for limit in (prompt_token_limit(model), working):
-        if limit is not None:
-            limits.append(max(0, limit // 8))
-    return min(limits)
+    limit = prompt_token_limit(model)
+    if limit is None:
+        return MAX_RESULT_TOKENS
+    return min(MAX_RESULT_TOKENS, max(0, limit // 8))
 
 
 def _hash(text):

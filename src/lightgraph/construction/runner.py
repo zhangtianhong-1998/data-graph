@@ -38,7 +38,6 @@ def runtime_options(config):
     return HarnessOptions(output_token_field=settings.output_token_field, model=settings.model, base_url=settings.base_url,
         api_key_env=settings.api_key_env, max_input_tokens=capacity,
         max_output_tokens=settings.max_output_tokens,
-        working_context_tokens=settings.working_context_tokens,
         timeout_seconds=settings.timeout_seconds,
         max_calls=settings.max_calls if settings.max_calls is not None else 2**53 - 1,
         max_run_seconds=config.max_run_seconds, retries=settings.retries,

@@ -750,8 +750,8 @@
               "type": "null"
             }
           ],
-          "default": 32768,
-          "description": "Harness working-context target; null disables automatic compaction including overflow recovery. Token-meter estimates are calibrated from provider usage.",
+          "default": null,
+          "description": "Legacy soft-window setting retained for configuration migration; not applied by Harness. DSH manages automatic compaction natively at its default 80% threshold.",
           "title": "Working Context Tokens"
         },
         "max_response_bytes": {
@@ -769,11 +769,19 @@
           "title": "Max Response Bytes"
         },
         "retries": {
-          "default": 1,
-          "maximum": 1,
-          "minimum": 0,
-          "title": "Retries",
-          "type": "integer"
+          "anyOf": [
+            {
+              "maximum": 5,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional model-request retry override; null uses the native DSH retry policy (5 retries with exponential backoff).",
+          "title": "Retries"
         }
       },
       "title": "ModelConfig",

@@ -58,9 +58,9 @@ def test_saved_limits_reach_next_worker_and_request_without_restart(
     monkeypatch.setenv('SETTINGS_RUNTIME_TEST_KEY', 'synthetic-settings-runtime-secret')
     limits_versions = [
         {"max_calls": 10, "max_prompt_tokens": 100000, "context_window_tokens": 102048,
-         "max_output_tokens": 2048, "timeout_seconds": 17.5, "working_context_tokens": 24576},
+         "max_output_tokens": 2048, "timeout_seconds": 17.5},
         {"max_calls": 20, "max_prompt_tokens": 200000, "context_window_tokens": 204096,
-         "max_output_tokens": 4096, "timeout_seconds": 29.25, "working_context_tokens": None},
+         "max_output_tokens": 4096, "timeout_seconds": 29.25},
     ]
     prefix = '/api/projects/settings'
     with TestClient(create_app(tmp_path/'workspace', frontend_dir=tmp_path/'missing')) as client:

@@ -20,7 +20,8 @@ def test_new_project_defaults_match_native_runtime_and_preserve_compression_targ
                 'max_output_tokens': 65536, 'timeout_seconds': 800}
     assert {key: model[key] for key in expected} == expected
     assert config['max_run_seconds'] == 60000
-    assert model['working_context_tokens'] == 32768
+    assert model['working_context_tokens'] is None
+    assert model['retries'] is None
     # Defaults reach the native adapter as well as the form/API contract.
     model.update(mode='in_environment', model='fixture', base_url='http://127.0.0.1:9999/v1')
     selected = runtime_options(RunConfig.model_validate(config))
@@ -30,7 +31,8 @@ def test_new_project_defaults_match_native_runtime_and_preserve_compression_targ
     assert selected.max_calls == direct.max_calls == 2000
     assert selected.max_run_seconds == direct.max_run_seconds == 60000
     assert selected.timeout_seconds == direct.timeout_seconds == 800
-    assert selected.working_context_tokens == direct.working_context_tokens == 32768
+    assert selected.working_context_tokens is direct.working_context_tokens is None
+    assert selected.retries is direct.retries is None
 
 
 def test_explicit_saved_limits_and_null_opt_out_survive_new_defaults(tmp_path):

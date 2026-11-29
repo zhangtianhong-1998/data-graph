@@ -51,7 +51,8 @@ export function apply(ctx, config) {
   const restricted = new WeakSet()
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     if (!restricted.has(agent)) {
-      agent.ctx.tools.restrict({ allow: ctx.tools.schemas().map(tool => tool.name).filter(permitted) })
+      const entries = typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll() : ctx.tools.schemas()
+      agent.ctx.tools.restrict({ allow: entries.map(tool => tool.name).filter(permitted) })
       restricted.add(agent)
     }
     return next()

@@ -583,7 +583,7 @@ def review_overlap_patterns(config, patterns, *, api_key=None, check_cancelled=N
             elif global_failure:
                 stop_reason = reason
                 break
-            elif retryable and all(transport_retries[pid] < model.retries for pid in issued):
+            elif retryable and all(transport_retries[pid] < (model.retries if model.retries is not None else 1) for pid in issued):
                 transport_retries.update(issued.keys())
                 retries.append((profiles, attempt, limits))
         else:

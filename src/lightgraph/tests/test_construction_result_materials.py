@@ -242,7 +242,7 @@ def test_windows_style_reader_rejects_redirected_files_and_directories(tmp_path)
 
 def test_small_usable_window_includes_wrapper_and_live_budget(tmp_path, monkeypatch):
     config = config_for(tmp_path)
-    config.model.working_context_tokens = 8192
+    config.model.max_prompt_tokens = 8192
     tools = ConstructionTools(config, tmp_path / "work")
     try:
         assert tools.result_materials.token_limit == 1024

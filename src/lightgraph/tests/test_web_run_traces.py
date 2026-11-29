@@ -115,7 +115,7 @@ def test_export_lease_blocks_clear_until_download_or_cancel_releases(client,monk
 def test_model_limits_save_for_inline_and_agent_file(client):
     path='/api/projects/p/model-limits'
     desired={'max_calls':24,'max_prompt_tokens':1048576,'max_output_tokens':65536,'timeout_seconds':300,
-        'context_window_tokens':1114112,'working_context_tokens':32768}
+        'context_window_tokens':1114112}
     assert client.put(path,json=desired).status_code==428
     before=client.get(path)
     changed=client.put(path,json=desired,headers={'If-Match':before.headers['etag']})
@@ -132,7 +132,7 @@ def test_model_limits_save_for_inline_and_agent_file(client):
     resolved=workspace.resolved_config('p')
     assert resolved.resolved_model.max_calls==24 and resolved.agent_name=='custom-agent'
     assert resolved.resolved_model.max_prompt_tokens==1048576
-    assert resolved.resolved_model.working_context_tokens==32768
+    assert resolved.resolved_model.working_context_tokens is None
     assert workspace.file_path('p',asset['file_id']).read_bytes()==original
     assert workspace.get_config('p')['agent_config']!=asset['relative_path']
     assert 'model' not in workspace.get_config('p')
@@ -140,6 +140,7 @@ def test_model_limits_save_for_inline_and_agent_file(client):
     assert client.put(path,json={'api_key':'secret'},headers={'If-Match':etag}).status_code==400
     assert client.put(path,json={'max_output_tokens':0},headers={'If-Match':etag}).status_code==400
     assert client.put(path,json={'max_discovery_steps':24},headers={'If-Match':etag}).status_code==400
+    assert client.put(path,json={'working_context_tokens':32768},headers={'If-Match':etag}).status_code==400
     for invalid in (-1,1.5):
         assert client.put(path,json={'max_calls':invalid},headers={'If-Match':etag}).status_code==400
     assert client.get(path).json()['max_calls']==24
