@@ -331,8 +331,9 @@ def build_unit_config(
         f'## 并行单元上下文 ({unit_heading})\n\n'
         '仅处理本单元授权表，按表/主题拆分为小草稿并验证通过即发布（勿把全部表堆入同一份超长草稿，避免反复重写）。'
         '跨单元一致性：`key_names` 用物理编码列 `lower_snake_case`（多层级列如 `L1..L5` 用去层级业务编码名，禁退化为裸 `code`）；'
-        '单列编码唯一时勿将名称列塞入 `key_columns`；明确填写 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）'
-        '与 `applicability`（通用表填 `global`）；只要数据文档（含单表中文说明）明确说明了统一企业编码体系，即声明 `identity_scope: global`、'
+        '单列编码唯一时勿将名称列塞入 `key_columns`；所有实体与关系映射均须显式填写 `applicability`（通用目录/维度/全局事实表一律填 `applicability: {status: global}`，'
+        '切勿遗漏留默认 `unknown` 造成跨单元分叉）与 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）；'
+        '只要数据文档（含单表中文说明）明确说明了统一企业编码体系，即声明 `identity_scope: global`、'
         '`identity_domain`、`identity_evidence_refs` 与逐字 `identity_explanations`（无文档佐证的私有表保持默认 `identity_scope: unknown`）。'
         + shared_note
     )

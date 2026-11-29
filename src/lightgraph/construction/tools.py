@@ -1226,7 +1226,8 @@ class ConstructionTools:
                     return {'status': 'error', 'passed': False, 'code': issues[0]['code'], 'diagnostics': issues}
                 visible_graph = filter_graph_scopes(reused_graph, self.config.scopes, external_visible_ids=self._base_visible_ids)
                 from .statistics import graph_statistics
-                from .quality import name_mapping_advice, relation_evidence_advice
+                from .quality import entity_business_scope_advice, name_mapping_advice, relation_evidence_advice
+                scope_advice = entity_business_scope_advice(record.draft)
                 return {"status": "ok", "state": record.status, "passed": True,
                         "reused_immutable_validation": True,
                         "diagnostics": [], "metrics": record.validation.metrics,
@@ -1234,6 +1235,7 @@ class ConstructionTools:
                         "statistics": graph_statistics(visible_graph),
                         "quality_advice": (name_mapping_advice(record.draft, visible_graph)
                                            + relation_evidence_advice(record.draft, visible_graph)),
+                        **({"applicability_advice": scope_advice} if scope_advice else {}),
                         "evidence_ref": record.validation.evidence_refs[0] if record.validation.evidence_refs else None,
                         "candidate_graph": record.validation.graph_path,
                         "validation_id": record.validation.validation_id,
@@ -1327,7 +1329,8 @@ class ConstructionTools:
         stop = next((d['code'] for d in result['diagnostics'] if d.get('code') in TERMINAL_QUERY_CODES), None)
         budget_state = self._stop_queries(stop) if stop else None
         from .statistics import graph_statistics
-        from .quality import name_mapping_advice, relation_evidence_advice
+        from .quality import entity_business_scope_advice, name_mapping_advice, relation_evidence_advice
+        scope_advice = entity_business_scope_advice(record.draft)
         visible_graph = filter_graph_scopes(graph, self.config.scopes, external_visible_ids=self._base_visible_ids)
         statistics = graph_statistics(visible_graph)
         from .failures import failure_guidance
@@ -1371,6 +1374,7 @@ class ConstructionTools:
                 "validation_id": current.validation.validation_id, 'read_window': read_window,
                 'quality_advice': (name_mapping_advice(record.draft, visible_graph)
                                    + relation_evidence_advice(record.draft, visible_graph)),
+                **({'applicability_advice': scope_advice} if scope_advice else {}),
                 'source_circuits': self.source_circuits.summary(),
                 **failure_guidance(diagnostics),
                 **({'resource_state': budget_state} if budget_state else {}),

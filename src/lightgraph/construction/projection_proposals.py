@@ -37,6 +37,7 @@ class _Inputs:
         self.inputs = {c['contributor_id']: c for c in inputs}
         self.graph_digests = {}
         self.by_owner = {}
+        self.by_layouts = {}
 
     def digest(self, owner):
         if owner not in self.graph_digests:
@@ -57,6 +58,14 @@ class _Inputs:
                                     {d['type']: d for d in graph['definitions']['entities']},
                                     {d['type']: d for d in graph['definitions']['relations']})
         return self.by_owner[owner]
+
+    def layouts(self, owner):
+        if owner not in self.by_layouts:
+            from .hierarchy_replay import _level_positions
+            graph = self.inputs[owner]['graph']
+            _, _, _, _, relations = self.index(owner)
+            self.by_layouts[owner] = _level_positions(graph, graph['nodes'], relations)
+        return self.by_layouts[owner]
 
 
 def _cells(node, names):
@@ -91,14 +100,15 @@ def _own_support(support, owner):
     return True
 
 
-def _binding_projection(node, definition, address, own):
+def _binding_projection(node, definition, address, own, *, positions=None):
     """Compare physical row/property projection across all supports for this selected binding."""
-    from .hierarchy_observations import _predicate_terms
+    from .hierarchy_observations import _POSITION_NAME, _matches_position, _predicate_terms
 
     observations = set()
     col_values = defaultdict(set)
     driver_types = {}
     key_pairs = tuple(zip(address[-1], (node['identity'][name] for name in definition['key_names']), strict=True))
+    layout = positions or {}
     for support in own:
         prov = support['provenance']
         primary = prov.get('label_column')
@@ -107,14 +117,27 @@ def _binding_projection(node, definition, address, own):
                 or support.get('identity_decision_refs')):
             return None
         constants = prov.get('constant_properties') or {}
+        declared_roles = prov.get('hierarchy_position_roles') or {}
+        observed = support.get('properties') or {}
+        effective_constants = {}
+        for cname, cval in constants.items():
+            role = declared_roles.get(cname)
+            is_pos = (
+                role in (None, 'node')
+                and (role == 'node' or bool(_POSITION_NAME.fullmatch(cname)))
+                and canonical(observed.get(cname)) == canonical([cval])
+                and _matches_position(cval, address[-1], layout, prov, prov.get('source_column_ordinals'))
+            )
+            if not is_pos:
+                effective_constants[cname] = cval
         context = business_context_identity(support)
         nonnull = set(prov.get('key_columns') or address[-1]) | {primary}
         observations.add(canonical([support['scope_ref'], sorted(support.get('required_scope_refs', [])),
                                     context, _predicate_terms(prov.get('predicate'), nonnull),
-                                    sorted(prov.get('scope_columns', [])), primary, label, constants]))
+                                    sorted(prov.get('scope_columns', [])), primary, label, effective_constants]))
         row = support.get('row_context') or {}
         columns = prov.get('property_columns') or {}
-        for prop, values in (support.get('properties') or {}).items():
+        for prop, values in observed.items():
             if prop in columns:
                 if not values:
                     return None
@@ -258,8 +281,10 @@ class _RoleWitnesses(NamedTuple):
     table_local: tuple | None = None
 
 
-def _witnesses(node, binding, index, *, compare_shared_identity=False):
+def _witnesses(node, binding, index, *, compare_shared_identity=False, layouts=None):
+    from .hierarchy_observations import edge_observation_properties
     nodes, _, incident, entities, relations = index
+    layouts = layouts or {}
     witnessed = set()
     all_roles = set()
     table_local_roles = set()
@@ -339,8 +364,12 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
             if is_hierarchy:
                 role_dir = 'parent' if (orientation, end) in (('parent_to_child', 'source'), ('child_to_parent', 'target')) else 'child'
                 h_meaning = {k: v for k, v in meaning.items() if k not in ('type', 'original_type', 'hierarchy_orientation', 'description')}
+                ordered_cols = (own_cols, peer_cols) if end == 'source' else (peer_cols, own_cols)
+                level_positions = layouts.get((node['type'], source, own_cols), {})
+                h_props = edge_observation_properties(support, ordered_cols, level_positions, orientation)
+                h_conditions = (observation_scope(support), p.get('predicate'), h_props, support.get('row_context'))
                 h_evidence = digest('hierarchy_role_v1', h_meaning, role_dir, source, own_cols, peer_cols, peer_key,
-                                    *conditions, support.get('source_row_witness'))
+                                    *h_conditions, support.get('source_row_witness'))
                 hierarchy_roles.add(h_evidence)
                 if selected:
                     hierarchy_witnesses.add(h_evidence)
@@ -381,9 +410,11 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
                           (witnessed, table_local_roles))
 
 
-def _upstream_context(node, index):
+def _upstream_context(node, index, *, layouts=None):
     """Keep the complete observed ancestor graph of a declared hierarchy in the comparison."""
+    from .hierarchy_observations import edge_observation_properties
     nodes, _, incident, entities, relations = index
+    layouts = layouts or {}
     pending, seen, physical_facts, semantic_facts, hierarchy_facts, items = [node], set(), set(), set(), set(), []
     while pending:
         child = pending.pop()
@@ -420,8 +451,11 @@ def _upstream_context(node, index):
                                           support.get('row_context'), support.get('source_row_witness')))
                 semantic_facts.add(digest('semantic_ancestor_v1', anchors, orientation, rel_family, scope))
                 parent_cols, child_cols = (src_cols, dst_cols) if orientation == 'parent_to_child' else (dst_cols, src_cols)
+                level_positions = layouts.get((child['type'], src_addr, tuple(child_cols or ())), {})
+                h_props = edge_observation_properties(
+                    support, (tuple(src_cols or ()), tuple(dst_cols or ())), level_positions, orientation)
                 hierarchy_facts.add(digest('hierarchy_ancestor_v1', anchors, src_addr, parent_cols, child_cols,
-                                           scope, p.get('predicate'), p.get('constant_properties'),
+                                           scope, p.get('predicate'), h_props,
                                            support.get('row_context'), support.get('source_row_witness')))
             if not edge.get('supports') or len(physical_facts) > 1024:
                 return None, None, None, []
@@ -489,7 +523,7 @@ def _conditions(support, *, include_row_witness=True):
                       support.get('source_row_witness') if include_row_witness else None, protected])
 
 
-def _observation(node, definition, binding, index, own):
+def _observation(node, definition, binding, index, own, *, layouts=None):
     result = _Observation(node)
     all_supports = node.get('supports') or []
     labels = {s.get('observed_label') or s.get('label') for s in all_supports}
@@ -535,7 +569,8 @@ def _observation(node, definition, binding, index, own):
         contract.pop('identity_domain', None)
         contract['identity_context_keys'] = [names.index(key) for key in definition.get('identity_context_keys') or ()]
         result.registry_contract = canonical([contract, node.get('node_role')])
-    physical = _binding_projection(node, definition, _address(binding), own)
+    positions = (layouts or {}).get((node['type'], _address(binding)[:3], binding.key_columns))
+    physical = _binding_projection(node, definition, _address(binding), own, positions=positions)
     if not physical:
         result.reason = 'conflicting_or_unbound_columns'
         return result
@@ -544,12 +579,13 @@ def _observation(node, definition, binding, index, own):
                          tuple(sorted({_conditions(s) for s in own})))
     result.cross_table_boundaries = (signature[-1], canonical(node.get('identity_context')),
                                      tuple(sorted({_conditions(s, include_row_witness=False) for s in own})))
-    result.roles = _witnesses(node, binding, index, compare_shared_identity=bool(result.sections or result.registries))
+    result.roles = _witnesses(node, binding, index,
+                              compare_shared_identity=bool(result.sections or result.registries), layouts=layouts)
     if not result.roles:
         result.reason = 'unverified_relation_role'
         return result
     result.ancestors, result.semantic_ancestors, result.hierarchy_ancestors, result.ancestor_items = _upstream_context(
-        node, index)
+        node, index, layouts=layouts)
     if result.ancestors is None:
         result.reason = 'unverified_ancestor_context'
     return result
@@ -557,6 +593,7 @@ def _observation(node, definition, binding, index, own):
 
 def _by_key(binding, data):
     index = data.index(binding.contributor_id)
+    layouts = data.layouts(binding.contributor_id)
     _, families, _, entities, _ = index
     by_key = defaultdict(list)
     definition = entities.get(binding.entity_type, {})
@@ -572,7 +609,7 @@ def _by_key(binding, data):
             if cells is None:
                 # A partially typed competitor may be another copy of a selected value.
                 return None
-            by_key[cells].append(_observation(node, definition, binding, index, own))
+            by_key[cells].append(_observation(node, definition, binding, index, own, layouts=layouts))
     return by_key
 
 

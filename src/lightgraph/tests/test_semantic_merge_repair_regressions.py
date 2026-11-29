@@ -1862,3 +1862,188 @@ def test_compound_hierarchy_position_slot_annotations_collapse_in_hierarchy_repl
     assert merged_edition['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 0
 
 
+def test_per_slot_unambiguous_multilabel_hierarchy_nodes_collapse_without_weakening_within_slot_conflict_guard():
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in (
+            'REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME',
+            'REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME',
+            'REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME',
+        )
+    ])
+    # P_DUAL has 1 unambiguous label per slot ('大类拨备' at L1, '拨备' at L2/L3).
+    # P_ISO is an isolated (self-equal) member with 1 unambiguous label per slot ('单类' at L1, '单项' at L2/L3).
+    # P_AMBIG has 2 conflicting labels at the SAME L3 slot ('坏账甲' vs '坏账乙') => must remain separate!
+    rows_normal = [
+        ('P_DUAL', '大类拨备', 'P_DUAL', '拨备', 'L3_CHILD', '坏账准备'),
+        ('L1_TOP', '财务收入', 'P_DUAL', '拨备', 'P_DUAL', '拨备'),
+        ('P_ISO', '单类', 'P_ISO', '单项', 'P_ISO', '单项'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'L3_NORM', '产品净收入'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'P_AMBIG', '坏账甲'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'P_AMBIG', '坏账乙'),
+    ]
+    rows_swapped = [
+        ('P_DUAL', '拨备', 'P_DUAL', '大类拨备', 'L3_CHILD', '坏账准备'),
+        ('L1_TOP', '财务收入', 'P_DUAL', '大类拨备', 'P_DUAL', '大类拨备'),
+        ('P_ISO', '单类', 'P_ISO', '单项', 'P_ISO', '单项'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'L3_NORM', '产品净收入'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'P_AMBIG', '坏账甲'),
+        ('L1_TOP', '财务收入', 'L2_NORM', '净销售收入', 'P_AMBIG', '坏账乙'),
+    ]
+    bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+
+    from lightgraph.construction.workspace import _merge_graphs
+    from lightgraph.runtime.config import FusionPolicyConfig
+    retain_fusion = FusionPolicyConfig(label_conflict_policy='retain_variants')
+
+    def make_branch(owner, item_type, rows, *, with_slots=False):
+        levels = [
+            ('REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME', 'L1'),
+            ('REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME', 'L2'),
+            ('REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME', 'L3'),
+        ]
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [{
+                'type': item_type, 'key_names': ['report_item_code'], 'identity_scope': 'unknown',
+                'mappings': [
+                    {**bind, 'key_columns': [kc], 'label_column': lc,
+                     **({'constant_properties': {'tree_position_slot': slot}} if with_slots else {})}
+                    for kc, lc, slot in levels
+                ],
+            }],
+            'relations': [{
+                'type': 'report_item_parent_child', 'source_type': item_type, 'target_type': item_type,
+                'hierarchy_orientation': 'parent_to_child',
+                'mappings': [
+                    {**bind, 'source_key_columns': [a], 'target_key_columns': [b], 'equal_endpoints': 'omit'}
+                    for (a, _, _), (b, _, _) in zip(levels, levels[1:])
+                ],
+            }],
+        }
+        with MemorySource([sheet], {sheet.qualified_name: rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet], label_conflict_policy='retain_variants')
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1)
+        published = _merge_graphs([graph], fusion_policy=retain_fusion)
+        published['access_fingerprint'] = f'fp_{owner}'
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': published, 'evidence_records': {}}
+
+    retain_policy = MergePolicyConfig(fusion_policy=retain_fusion)
+    e1 = make_branch('extract_1', 'report_item', rows_normal, with_slots=False)
+    e2 = make_branch('extract_2', 'report_item_member', rows_normal, with_slots=True)
+    merged = merge_construction_graphs([e1, e2], merge_policy=retain_policy)
+    assert merged == merge_construction_graphs([e2, e1], merge_policy=retain_policy)
+    counts = {
+        code: sum(1 for n in merged['nodes'] if n['identity'].get('report_item_code') == code)
+        for code in ('P_DUAL', 'P_ISO', 'L1_TOP', 'L2_NORM', 'L3_NORM', 'L3_CHILD', 'P_AMBIG')
+    }
+    # P_DUAL (connected multi-level) + P_ISO (isolated multi-level) + all uniform nodes collapse;
+    # P_AMBIG (within-slot conflicting labels at L3) stays strictly separate!
+    assert counts == {'P_DUAL': 1, 'P_ISO': 1, 'L1_TOP': 1, 'L2_NORM': 1, 'L3_NORM': 1, 'L3_CHILD': 1, 'P_AMBIG': 2}
+    diag = merged['fusion_diagnostics']['hierarchy_replay_diagnostics']
+    assert diag['accepted_groups'] == 6
+    assert diag['rejected_physical_sets'] == {'multiple_labels': 1}
+
+    # Negative guard: swapped per-slot labels on P_DUAL must NOT collapse.
+    e2_swapped = make_branch('extract_2', 'report_item_member', rows_swapped, with_slots=True)
+    merged_swapped = merge_construction_graphs([e1, e2_swapped], merge_policy=retain_policy)
+    assert sum(1 for n in merged_swapped['nodes'] if n['identity'].get('report_item_code') == 'P_DUAL') == 2
+
+
+def test_validate_graph_draft_emits_applicability_advice_when_entity_scope_unknown(tmp_path):
+    from lightgraph.tests.test_construction_tools import config_for, draft
+
+    tools = ConstructionTools(config_for(tmp_path), tmp_path / 'work')
+    try:
+        table = tools.describe_sources()['tables'][0]
+        value = draft(table)
+        assert tools.save_graph_draft(dump_yaml(value))['status'] == 'ok'
+        res = tools.call('validate_graph_draft', draft_id=value['draft_id'])
+        assert res['passed'] and res['quality_advice'] == []
+        advice, = res['applicability_advice']
+        assert advice['code'] == 'entity_business_scope_unknown'
+        assert advice['entity_type'] == '设备'
+        assert advice['mapping_indexes'] == [0]
+
+        value['entities'][0]['mappings'][0]['applicability'] = {'status': 'global'}
+        assert tools.save_graph_draft(dump_yaml(value))['status'] == 'ok'
+        res_global = tools.call('validate_graph_draft', draft_id=value['draft_id'])
+        assert res_global['passed'] and 'applicability_advice' not in res_global
+    finally:
+        tools.close()
+
+
+def test_projection_proposals_ignore_verified_hierarchy_position_slot_constants_on_one_side(tmp_path):
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in (
+            'REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME',
+            'REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME',
+        )
+    ])
+    rows = [('L1_01', '财务收入', 'L2_01', '净销售收入')]
+    bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+
+    def build_branch(owner, item_type, *, node_const=None, edge_const=None):
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [{
+                'type': item_type, 'key_names': ['report_item_code'], 'identity_scope': 'unknown',
+                'mappings': [
+                    {**bind, 'key_columns': ['REPORT_ITEM_L1_CODE'], 'label_column': 'REPORT_ITEM_L1_NAME',
+                     **({'constant_properties': node_const} if node_const else {})},
+                    {**bind, 'key_columns': ['REPORT_ITEM_L2_CODE'], 'label_column': 'REPORT_ITEM_L2_NAME'},
+                ],
+            }],
+            'relations': [{
+                'type': 'report_item_parent_child', 'source_type': item_type, 'target_type': item_type,
+                'hierarchy_orientation': 'parent_to_child',
+                'mappings': [{
+                    **bind, 'source_key_columns': ['REPORT_ITEM_L1_CODE'], 'target_key_columns': ['REPORT_ITEM_L2_CODE'],
+                    **({'constant_properties': edge_const} if edge_const else {}),
+                }],
+            }],
+        }
+        with MemorySource([sheet], {sheet.qualified_name: rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet])
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1, access_fingerprint='fp_same')
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': graph}
+
+    u1 = build_branch('extract_1', 'report_item')
+    u2 = build_branch(
+        'extract_2', 'report_item_member',
+        node_const={'tree_position_slot': 'L1'},
+        edge_const={'parent_position_slot': 'L1', 'child_position_slot': 'L2'},
+    )
+    analysis = analyze_overlap_patterns([u1, u2])
+    card = next(p for p in analysis.patterns if p['kind'] == 'entity' and p['basis'] == 'same_physical_key'
+                and p['witness_binding']['key_columns'] == ['REPORT_ITEM_L1_CODE'])
+    alignment = []
+    for i, m in enumerate(card['members']):
+        r_idx = next(j for j, r in enumerate(m['roles']) if r['end'] == 'source' and r['source_indexes'])
+        alignment.append({'member_index': i, 'source_index': m['roles'][r_idx]['source_indexes'][0], 'role_index': r_idx})
+    _, (rep,) = verify_projection_proposals(
+        MergePolicyConfig(), [u1, u2], [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+    assert rep['verified_groups'] == 1, rep
+    assert rep['verified_groups_by_basis'] == {'same_physical_hierarchy_projection': 1}
+
+    # Negative guard: mismatched depth ('L2' on L1) or non-positional constant ('edition': 'L1') still rejects.
+    for bad_const in ({'tree_position_slot': 'L2'}, {'edition': 'L1'}):
+        u2_bad = build_branch('extract_2', 'report_item_member', node_const=bad_const)
+        _, (bad_rep,) = verify_projection_proposals(
+            MergePolicyConfig(), [u1, u2_bad], [card],
+            [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+        assert bad_rep['verified_groups'] == 0
+        assert bad_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 1}
+
+
+

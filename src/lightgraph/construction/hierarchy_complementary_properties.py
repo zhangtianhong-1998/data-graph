@@ -34,7 +34,7 @@ def complementary_columns(nodes, members, physical_groups):
         cohorts = defaultdict(set)
         for nid in ids & known_applicability:
             member = members[nid]
-            if member.has_label_conflict:
+            if member.has_slot_label_conflict:
                 continue
             bindings = member.bindings[keys]
             scopes = frozenset(fact[3].scope for fact in bindings)

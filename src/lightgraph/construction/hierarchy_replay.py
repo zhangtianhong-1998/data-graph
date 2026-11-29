@@ -110,6 +110,7 @@ class _Member:
     unit: str
     has_label_conflict: bool
     raw_key: tuple
+    has_slot_label_conflict: bool = False
 
 
 def _row_matches_endpoint(row, columns, raw_key):
@@ -185,11 +186,14 @@ def _member(node, definition, layouts, captions=None, complementary=None):
     # another occurrence of this member in a different hierarchy slot cannot
     # witness that edge. The member's own identity still uses every observation.
     per_binding = defaultdict(set)
+    per_slot_labels = defaultdict(set)
     for fact in observations:
         per_binding[fact[0]].add(fact)
+        per_slot_labels[fact[0], fact[1]].add(fact[2])
     bindings = {keys: frozenset(facts) for keys, facts in per_binding.items()}
+    slot_conflict = any(len(slot_lbls) > 1 for slot_lbls in per_slot_labels.values())
     return _Member(addresses.pop(), canonical(cells), bindings, frozenset(observations),
-                   units.pop(), len(labels) > 1, raw_key)
+                   units.pop(), len(labels) > 1, raw_key, slot_conflict)
 
 
 def _worksheet_edge_facts(entries, stats):
@@ -598,9 +602,14 @@ def _verified_groups(graph, excluded_types, stats, physical_sets, trace=None, re
     for ids in sets:
         first = members[next(iter(ids))]
         name_groups = defaultdict(set)
+        slot_groups = defaultdict(set)
         for i in ids:
             names = frozenset(label for _, _, label, _, _ in members[i].observations)
             name_groups[names].add(i)
+            if not members[i].has_slot_label_conflict:
+                slot_sig = frozenset((keys, label_column, label)
+                                     for keys, label_column, label, _, _ in members[i].observations)
+                slot_groups[slot_sig].add(i)
         multiple_labels = len(name_groups) > 1 or first.has_label_conflict
         if multiple_labels:
             multi_label_sets += 1
@@ -616,7 +625,10 @@ def _verified_groups(graph, excluded_types, stats, physical_sets, trace=None, re
                 any((nodes[i]['type'], first.address, k) in layouts for i in ids for k in members[i].bindings)
                 and len({boundary.scope for i in ids for _, _, _, boundary, _ in members[i].observations}) == 1):
             review_sets.extend(peers for peers in name_groups.values() if len(peers) > 1)
-        single_name = [peers for names, peers in name_groups.items() if len(names) == 1 and len(peers) > 1]
+        # Require either one uniform label across all slots OR an unambiguous single label
+        # at every observed (key_columns, label_column) slot matching verbatim across peers.
+        # Within-slot ambiguity (2+ labels at one slot) and mixed-vs-uniform bridging remain rejected.
+        single_name = [peers for peers in slot_groups.values() if len(peers) > 1]
         eligible_groups = [peers for peers in single_name if len({nodes[i]['type'] for i in peers}) == len(peers)]
         if not complete_key:
             reason = 'overlapping_projection_sets'

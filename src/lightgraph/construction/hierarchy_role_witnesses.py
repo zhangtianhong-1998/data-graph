@@ -43,7 +43,7 @@ class IsolatedRoleIndex:
         self.unavailable = {}
         self.results = {}
         for nid, member in members.items():
-            if incidents.get(nid) or nid in excluded or member.has_label_conflict:
+            if incidents.get(nid) or nid in excluded or member.has_slot_label_conflict:
                 continue
             node = nodes[nid]
             origins = _mapping_origins(node)

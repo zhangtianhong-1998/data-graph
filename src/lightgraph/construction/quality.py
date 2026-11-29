@@ -170,3 +170,33 @@ def relation_evidence_advice(draft, graph=None):
             'message': '部分关系证据不足以比较事实是否相同；各阻断项分别统计，数量可能重叠。原始关系和来源仍然保留。',
             'next_action': '补充所缺的适用范围或来源定位。查询投影凭证只标识已观察元组，不代表数据库物理行或跨源同一时刻快照。'})
     return advice
+
+
+def entity_business_scope_advice(draft):
+    """Highlight entity mappings left at default unknown business_context to prevent global-vs-unknown merge forks."""
+    if not isinstance(draft, GraphDraft):
+        draft = GraphDraft.model_validate(draft)
+    advice = []
+    for index, entity in enumerate(draft.entities):
+        if any(getattr(mapping, 'kind', None) == 'metadata_column' for mapping in entity.mappings):
+            continue
+        unknown_mappings = [
+            (number, f'{mapping.source_id}.{mapping.schema_name}.{mapping.table}')
+            for number, mapping in enumerate(entity.mappings)
+            if mapping.business_context.status == 'unknown'
+        ]
+        if not unknown_mappings:
+            continue
+        advice.append({
+            'code': 'entity_business_scope_unknown',
+            'severity': 'warning',
+            'entity_type': entity.type,
+            'path': ['entities', index, 'mappings'],
+            'mapping_indexes': [number for number, _ in unknown_mappings],
+            'tables': sorted({table for _, table in unknown_mappings}),
+            'message': '该实体有映射未显式声明 applicability/business_context（默认为 unknown）；'
+                       '并行合并时 unknown 无法与对端 global 自动对齐，会产生跨单元重复节点。',
+            'next_action': '核对材料：通用目录、维度表或全局事实表请显式补填 applicability: {status: global}；'
+                           '按项目/组织/时期限定的表请声明 scoped 并绑定对应列，再重新验证发布。',
+        })
+    return advice
