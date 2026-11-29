@@ -323,7 +323,9 @@ def build_unit_config(
     shared_note = (
         f'\n共享来源：{", ".join(shared_tables)}（跨单元共用）。'
         '保持实体类型名简洁稳定（勿加无业务含义的 `_member`/`_item` 任意后缀）、`key_names` 一致、'
-        '父子层级明确填 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`）、通用目录表填 `applicability: {status: global}`、'
+        '父子层级统一建模为 1 个关系类型（如 `<entity>_parent_of`，明确填 `hierarchy_orientation: parent_to_child`，'
+        '把 L1→L2、L2→L3 等相邻层写入同一关系的多个 `mappings`，严禁按层拆分为 `l1_parent_of_l2`、`l2_parent_of_l3` 等多个关系类型）、'
+        '通用目录表填 `applicability: {status: global}`、'
         '`context_columns` 仅留必要路径列；若本单元私有事实表引用了共享目录表的同一编码，优先按真实外键/语义关联到共享目录实体或复用文档口径声明。'
         if shared_tables else ''
     )
@@ -333,6 +335,7 @@ def build_unit_config(
         '跨单元一致性：`key_names` 用物理编码列 `lower_snake_case`（多层级列如 `L1..L5` 用去层级业务编码名，禁退化为裸 `code`）；'
         '单列编码唯一时勿将名称列塞入 `key_columns`；所有实体与关系映射均须显式填写 `applicability`（通用目录/维度/全局事实表一律填 `applicability: {status: global}`，'
         '切勿遗漏留默认 `unknown` 造成跨单元分叉）与 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）；'
+        '同一张表的多层自引用父子层级（如 `L1..L5`）必须合并为 1 个父子关系类型并写入多个 `mappings`，严禁按层级拆成多个关系类型；'
         '只要数据文档（含单表中文说明）明确说明了统一企业编码体系，即声明 `identity_scope: global`、'
         '`identity_domain`、`identity_evidence_refs` 与逐字 `identity_explanations`（无文档佐证的私有表保持默认 `identity_scope: unknown`）。'
         + shared_note
@@ -619,7 +622,12 @@ def published_workflow_summary(project_output_dir):
 
 def effective_merge_policy(config, node=None):
     workflow_policy = config.workflow.merge_policy if config.workflow else MergePolicyConfig()
-    policy = (getattr(node, 'merge_policy', None) or workflow_policy).model_copy(deep=True)
+    node_policy = getattr(node, 'merge_policy', None)
+    policy = (node_policy or workflow_policy).model_copy(deep=True)
+    if (node_policy is not None
+            and 'relation_fusion_mode' not in node_policy.model_fields_set
+            and workflow_policy.relation_fusion_mode != 'preserve'):
+        policy.relation_fusion_mode = workflow_policy.relation_fusion_mode
     inherited = policy.fusion_policy or workflow_policy.fusion_policy
     if inherited is None and policy.conflict_mode == "strict" and "fusion_policy" not in config.model_fields_set:
         inherited = config.fusion_policy.model_copy(update={"label_conflict_policy": "strict"})

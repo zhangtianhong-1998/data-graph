@@ -2109,12 +2109,11 @@ def test_same_entity_type_cross_unit_hierarchy_replay_collapses_and_keeps_same_u
     assert diag['accepted_groups'] == 5
     assert diag['groups_rejected_during_endpoint_remap'] == 0
     assert diag['rejected_physical_sets'] == {}
-    # Every input edge fact is preserved (either 4 coalesced dual-contributor edges or 8 specialized edges).
-    if same_rel_desc:
-        assert len(merged['edges']) == 4
-        assert all({s['contributor_id'] for s in e['supports']} == {'extract_1', 'extract_2'} for e in merged['edges'])
-    else:
-        assert len(merged['edges']) == 8
+    # Structurally identical self-referencing hierarchies share formal orientation semantics,
+    # so differing prose descriptions no longer fork them into __def_ parallel edges.
+    assert len(merged['edges']) == 4
+    assert all(e['type'] == 'report_item_parent_child' for e in merged['edges'])
+    assert all({s['contributor_id'] for s in e['supports']} == {'extract_1', 'extract_2'} for e in merged['edges'])
     # Republication of the merged graph must be idempotent and preserve edge IDs & supports.
     republished = merge_construction_graphs([{'kind': 'merged', 'contributor_id': 'tree', 'graph': merged}])
     assert len(republished['nodes']) == 5
@@ -2129,6 +2128,426 @@ def test_same_entity_type_cross_unit_hierarchy_replay_collapses_and_keeps_same_u
         dup_merged = merge_construction_graphs([dup_e1, e2])
         assert dup_merged['fusion_diagnostics']['hierarchy_replay_diagnostics']['rejected_physical_sets'].get(
             'competing_instances_in_one_type') == 1
+
+
+@pytest.mark.parametrize('e2_variant', ['unified_parent_of', 'reversed_child_of', 'different_entity_def_variant'])
+def test_relation_fusion_coalesces_split_and_cross_unit_hierarchy_relations_losslessly(tmp_path, e2_variant):
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+    from lightgraph.retrieval import sync_graph_to_retrieval
+    from lightgraph.runtime.config import FusionPolicyConfig, MergePolicyConfig
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in (
+            'REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME',
+            'REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME',
+            'REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME',
+        )
+    ])
+    # Include a padded repeated pair (L1_01 -> L2_01 appears in both L1->L2 and L2->L3)
+    # matching real Sheet1 where per-level relation splitting creates parallel edges within extract_1.
+    rows = [
+        ('L1_01', '财务收入', 'L2_01', '净销售收入', 'L3_01', '产品净收入'),
+        ('L1_01', '财务收入', 'L1_01', '财务收入', 'L2_01', '净销售收入'),
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_02', '坏账准备'),
+    ]
+    bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+    levels = [
+        ('REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME', 'L1'),
+        ('REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME', 'L2'),
+        ('REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME', 'L3'),
+    ]
+
+    def build_unit(owner, entity_type, relations, *, with_slots=False):
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [{
+                'type': entity_type, 'key_names': ['report_item_code'], 'identity_scope': 'unknown',
+                'mappings': [
+                    {**bind, 'key_columns': [kc], 'label_column': lc,
+                     **({'constant_properties': {'tree_position_slot': slot}} if with_slots else {})}
+                    for kc, lc, slot in levels
+                ],
+            }],
+            'relations': relations,
+        }
+        with MemorySource([sheet], {sheet.qualified_name: rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet])
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1, access_fingerprint=f'fp_{owner}')
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': graph, 'evidence_records': {}}
+
+    if e2_variant == 'different_entity_def_variant':
+        # Both branches use the same relation name 'report_item_parent_child' on different entity type names
+        # (report_item vs report_item_member), causing retain_definition_variants to split into __def_ variants.
+        e1 = build_unit('extract_1', 'report_item', [{
+            'type': 'report_item_parent_child', 'source_type': 'report_item', 'target_type': 'report_item',
+            'description': '利润表报表项父子关系', 'hierarchy_orientation': 'parent_to_child',
+            'mappings': [
+                {**bind, 'source_key_columns': [a], 'target_key_columns': [b], 'equal_endpoints': 'omit'}
+                for (a, _, _), (b, _, _) in zip(levels, levels[1:])
+            ],
+        }])
+        e2 = build_unit('extract_2', 'report_item_member', [{
+            'type': 'report_item_parent_child', 'source_type': 'report_item_member', 'target_type': 'report_item_member',
+            'description': '财务科目上下级包含关系', 'hierarchy_orientation': 'parent_to_child',
+            'mappings': [
+                {**bind, 'source_key_columns': [a], 'target_key_columns': [b], 'equal_endpoints': 'omit',
+                 'constant_properties': {'parent_position_slot': sa, 'child_position_slot': sb}}
+                for (a, _, sa), (b, _, sb) in zip(levels, levels[1:])
+            ],
+        }], with_slots=True)
+    else:
+        # Exact run_9021f8f2 shape: extract_1 splits L1->L2 and L2->L3 into separate relation types with is_not_null predicates.
+        e1 = build_unit('extract_1', 'report_item', [
+            {
+                'type': 'l1_parent_of_l2', 'source_type': 'report_item', 'target_type': 'report_item',
+                'description': 'L1到L2父子关系', 'hierarchy_orientation': 'parent_to_child',
+                'mappings': [{
+                    **bind, 'source_key_columns': ['REPORT_ITEM_L1_CODE'], 'target_key_columns': ['REPORT_ITEM_L2_CODE'],
+                    'equal_endpoints': 'omit',
+                    'predicate': {'all': [
+                        {'column': 'REPORT_ITEM_L1_CODE', 'op': 'is_not_null'},
+                        {'column': 'REPORT_ITEM_L2_CODE', 'op': 'is_not_null'},
+                    ]},
+                }],
+            },
+            {
+                'type': 'l2_parent_of_l3', 'source_type': 'report_item', 'target_type': 'report_item',
+                'description': 'L2到L3父子关系', 'hierarchy_orientation': 'parent_to_child',
+                'mappings': [{
+                    **bind, 'source_key_columns': ['REPORT_ITEM_L2_CODE'], 'target_key_columns': ['REPORT_ITEM_L3_CODE'],
+                    'equal_endpoints': 'omit',
+                    'predicate': {'all': [
+                        {'column': 'REPORT_ITEM_L2_CODE', 'op': 'is_not_null'},
+                        {'column': 'REPORT_ITEM_L3_CODE', 'op': 'is_not_null'},
+                    ]},
+                }],
+            },
+        ])
+        if e2_variant == 'unified_parent_of':
+            e2 = build_unit('extract_2', 'report_item', [{
+                'type': 'report_item_parent_of', 'source_type': 'report_item', 'target_type': 'report_item',
+                'description': '报表项直接父子层级', 'hierarchy_orientation': 'parent_to_child', 'acyclic': True,
+                'mappings': [
+                    {**bind, 'source_key_columns': [a], 'target_key_columns': [b], 'equal_endpoints': 'omit'}
+                    for (a, _, _), (b, _, _) in zip(levels, levels[1:])
+                ],
+            }])
+        else:
+            e2 = build_unit('extract_2', 'report_item', [{
+                'type': 'report_item_child_of', 'source_type': 'report_item', 'target_type': 'report_item',
+                'description': '报表项直接子到父层级', 'hierarchy_orientation': 'child_to_parent',
+                'mappings': [
+                    {**bind, 'source_key_columns': [b], 'target_key_columns': [a], 'equal_endpoints': 'omit'}
+                    for (a, _, _), (b, _, _) in zip(levels, levels[1:])
+                ],
+            }])
+
+    # Default policy preserves distinct relation types (backward compatibility).
+    preserve_policy = MergePolicyConfig(fusion_policy=FusionPolicyConfig())
+    assert 'relation_fusion_mode' not in preserve_policy.model_dump(mode='json')
+    preserved = merge_construction_graphs([e1, e2], merge_policy=preserve_policy)
+    assert len(preserved['nodes']) == 5
+    assert 'relation_fusion' not in preserved['fusion_diagnostics']
+    assert len(preserved['edges']) > 4
+
+    # Relation fusion coalesces split & cross-unit hierarchy edges into 1 canonical relation.
+    fuse_policy = MergePolicyConfig(
+        relation_fusion_mode='coalesce_verified_hierarchy',
+        fusion_policy=FusionPolicyConfig(),
+    )
+    assert fuse_policy.model_dump(mode='json')['relation_fusion_mode'] == 'coalesce_verified_hierarchy'
+    fused = merge_construction_graphs([e1, e2], merge_policy=fuse_policy)
+    assert fused == merge_construction_graphs([e2, e1], merge_policy=fuse_policy)
+    assert len(fused['nodes']) == 5
+    assert len(fused['edges']) == 4
+    assert fused['fusion_diagnostics']['output_multi_edge_pairs'] == 0
+    assert fused['fusion_diagnostics']['output_endpoint_pair_excess'] == 0
+    rf = fused['fusion_diagnostics']['relation_fusion']
+    assert rf['mode'] == 'coalesce_verified_hierarchy'
+    assert rf['fused_hierarchy_groups'] == 4
+    assert rf['collapsed_hierarchy_edges'] == len(preserved['edges']) - 4
+    assert len(fused['definitions']['relations']) == 1
+    winner_rel = fused['definitions']['relations'][0]
+    if e2_variant == 'unified_parent_of':
+        assert winner_rel['type'] == 'report_item_parent_of'
+        assert winner_rel['hierarchy_orientation'] == 'parent_to_child'
+    elif e2_variant == 'reversed_child_of':
+        # Unified non-level-split name beats level-split l1_parent_of_l2 / l2_parent_of_l3.
+        assert winner_rel['type'] == 'report_item_child_of'
+        assert winner_rel['hierarchy_orientation'] == 'child_to_parent'
+    else:
+        # __def_ variants restore cleanly back to report_item_parent_child with zero definition conflicts.
+        assert winner_rel['type'] == 'report_item_parent_child'
+        assert 'definition_variant' not in winner_rel
+        assert fused['definition_conflicts'] == []
+
+    # Verify 100% contributor support preservation and full endpoint_origins lineage.
+    for edge in fused['edges']:
+        owners = {
+            origin.get('contributor_id') or s.get('contributor_id')
+            for s in edge['supports']
+            for origin in (s.get('execution_origins') or [s])
+        }
+        assert owners == {'extract_1', 'extract_2'}
+        assert all(s.get('scope_ref') == 'public' for s in edge['supports'])
+
+    # Idempotence on re-merge and clean SQLite retrieval sync.
+    republished = merge_construction_graphs(
+        [{'kind': 'merged', 'contributor_id': 'merge_1', 'graph': fused}],
+        merge_policy=fuse_policy,
+    )
+    assert len(republished['nodes']) == 5 and len(republished['edges']) == 4
+    assert {e['id'] for e in republished['edges']} == {e['id'] for e in fused['edges']}
+    assert republished['fusion_diagnostics']['relation_fusion']['collapsed_hierarchy_edges'] == 0
+    sync_stats = sync_graph_to_retrieval(fused, tmp_path / f'retrieval_{e2_variant}')
+    assert sync_stats['nodes_indexed'] == 5 and sync_stats['edges_indexed'] == 4
+
+
+def test_relation_fusion_ordinary_mode_and_strict_negative_guards():
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+    from lightgraph.runtime.config import FusionPolicyConfig, MergePolicyConfig
+
+    fact = TableSpec(source_id='db', name='dm_sales', columns=[
+        ColumnSpec(name='metric_code'), ColumnSpec(name='metric_name'),
+        ColumnSpec(name='prod_code'), ColumnSpec(name='prod_name'),
+        ColumnSpec(name='ship_prod_code'), ColumnSpec(name='ship_prod_name'),
+        ColumnSpec(name='region_flag'),
+    ])
+    fact_b = TableSpec(source_id='db', name='dm_order', columns=[
+        ColumnSpec(name='metric_code'), ColumnSpec(name='metric_name'),
+        ColumnSpec(name='prod_code'), ColumnSpec(name='prod_name'),
+    ])
+    rows_sales = [('rev', '收入', 'P1', '昇腾', 'P2', '鲲鹏', 'CN')]
+    rows_order = [('rev', '收入', 'P1', '昇腾')]
+    bind_a = {'source_id': 'db', 'table': 'dm_sales', 'applicability': {'status': 'global'}}
+    bind_b = {'source_id': 'db', 'table': 'dm_order', 'applicability': {'status': 'global'}}
+
+    def build_ordinary(owner, rel_type, rel_desc, *, table_bind=None, target_col='prod_code',
+                       predicate=None, const_props=None):
+        tb = table_bind or bind_a
+        draft = {
+            'draft_id': f'd_{owner}_{rel_type}',
+            'entities': [
+                {'type': 'metric', 'key_names': ['metric_code'],
+                 'mappings': [{**tb, 'key_columns': ['metric_code'], 'label_column': 'metric_name'}]},
+                {'type': 'product', 'key_names': ['prod_code'],
+                 'mappings': [{**tb, 'key_columns': [target_col],
+                               'label_column': 'prod_name' if target_col == 'prod_code' else 'ship_prod_name'}]},
+            ],
+            'relations': [{
+                'type': rel_type, 'source_type': 'metric', 'target_type': 'product',
+                'description': rel_desc, 'hierarchy_orientation': 'none',
+                'mappings': [{
+                    **tb, 'source_key_columns': ['metric_code'], 'target_key_columns': [target_col],
+                    **({'predicate': predicate} if predicate else {}),
+                    **({'constant_properties': const_props} if const_props else {}),
+                }],
+            }],
+        }
+        with MemorySource([fact, fact_b], {fact.qualified_name: rows_sales, fact_b.qualified_name: rows_order}) as src:
+            res = execute_draft(draft, [src], [fact, fact_b])
+        assert res['passed'], res['diagnostics']
+        g = res['graph']
+        g.update(draft_id=draft['draft_id'], draft_revision=1)
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': g, 'evidence_records': {}}
+
+    u1 = build_ordinary('e1', 'metric_by_product', '收入指标按产品拆解')
+    u2 = build_ordinary('e2', 'indicator_to_prod', '财务指标关联产品维度')
+    shared = ['metric', 'product']
+
+    # coalesce_verified_hierarchy must leave ordinary relations untouched.
+    h_only = merge_construction_graphs(
+        [u1, u2],
+        merge_policy=MergePolicyConfig(shared_entity_types=shared, relation_fusion_mode='coalesce_verified_hierarchy',
+                                       fusion_policy=FusionPolicyConfig()),
+    )
+    assert len(h_only['edges']) == 2
+
+    # coalesce_verified fuses same-table, same-directed-key-columns ordinary relations cleanly.
+    full_policy = MergePolicyConfig(shared_entity_types=shared, relation_fusion_mode='coalesce_verified',
+                                    fusion_policy=FusionPolicyConfig())
+    fused = merge_construction_graphs([u1, u2], merge_policy=full_policy)
+    assert fused == merge_construction_graphs([u2, u1], merge_policy=full_policy)
+    assert len(fused['edges']) == 1
+    assert fused['fusion_diagnostics']['relation_fusion']['collapsed_ordinary_edges'] == 1
+    assert fused['edges'][0]['type'] == 'indicator_to_prod'
+
+    # Guard 1: different physical tables must NEVER fuse.
+    u_other_table = build_ordinary('e2', 'indicator_to_prod', '订单按产品拆解', table_bind=bind_b)
+    assert len(merge_construction_graphs([u1, u_other_table], merge_policy=full_policy)['edges']) == 2
+
+    # Guard 2: same table, different target key column (ship_prod_code vs prod_code) must NEVER fuse.
+    u_other_col = build_ordinary('e2', 'shipped_to_prod', '发货产品', target_col='ship_prod_code')
+    assert len(merge_construction_graphs([u1, u_other_col], merge_policy=full_policy)['edges']) == 2
+
+    # Guard 3: different business predicate must NEVER fuse.
+    u_pred = build_ordinary('e2', 'cn_metric_by_prod', '中国区指标',
+                            predicate={'column': 'region_flag', 'op': 'eq', 'value': 'CN'})
+    assert len(merge_construction_graphs([u1, u_pred], merge_policy=full_policy)['edges']) == 2
+
+    # Guard 4: different business constant properties must NEVER fuse.
+    u_prop = build_ordinary('e2', 'weighted_metric_by_prod', '加权指标', const_props={'caliber': 'net'})
+    assert len(merge_construction_graphs([u1, u_prop], merge_policy=full_policy)['edges']) == 2
+
+    # Guard 5: different ACL scope_ref must NEVER fuse.
+    u_private = deepcopy(u2)
+    u_private['graph']['edges'][0]['supports'][0]['scope_ref'] = 'finance'
+    assert len(merge_construction_graphs([u1, u_private], merge_policy=full_policy)['edges']) == 2
+
+    # Guard 6: disjoint self-hierarchies on the same table and conflicting opposite parent-child direction NEVER fuse.
+    from lightgraph.construction.relation_fusion import coalesce_verified_relations
+    disjoint_graph = {
+        'nodes': [{'id': n, 'type': 'Org'} for n in ('A', 'B', 'C', 'D')],
+        'definitions': {'relations': [
+            {'type': 'manager_of', 'source_type': 'Org', 'target_type': 'Org', 'hierarchy_orientation': 'parent_to_child'},
+            {'type': 'mentor_of', 'source_type': 'Org', 'target_type': 'Org', 'hierarchy_orientation': 'parent_to_child'},
+        ]},
+        'edges': [
+            {'id': 'e_ab', 'type': 'manager_of', 'source': 'A', 'target': 'B', 'supports': [{
+                'scope_ref': 'public', 'properties': {},
+                'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['p'], 'target_key_columns': ['c']},
+            }]},
+            # Disjoint pair (C->D) and conflicting opposite direction (B->A):
+            {'id': 'e_cd', 'type': 'mentor_of', 'source': 'C', 'target': 'D', 'supports': [{
+                'scope_ref': 'public', 'properties': {},
+                'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['m'], 'target_key_columns': ['c']},
+            }]},
+            {'id': 'e_ba', 'type': 'mentor_of', 'source': 'B', 'target': 'A', 'supports': [{
+                'scope_ref': 'public', 'properties': {},
+                'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['m'], 'target_key_columns': ['c']},
+            }]},
+        ],
+    }
+    stats = coalesce_verified_relations(disjoint_graph, mode='coalesce_verified')
+    assert stats['collapsed_hierarchy_edges'] == 0 and len(disjoint_graph['edges']) == 3
+
+    # Guard 7: acyclic cycle guard blocks fusing cyclic combined topology under an acyclic=True winner.
+    cyclic_graph = {
+        'nodes': [{'id': n, 'type': 'Org'} for n in ('P', 'C', 'A', 'B')],
+        'definitions': {'relations': [
+            {'type': 'tree_parent', 'source_type': 'Org', 'target_type': 'Org',
+             'hierarchy_orientation': 'parent_to_child', 'acyclic': True},
+            {'type': 'l1_parent_of_l2', 'source_type': 'Org', 'target_type': 'Org',
+             'hierarchy_orientation': 'parent_to_child', 'acyclic': True},
+        ]},
+        'edges': [
+            # Shared pair P->C connects both types into one component, while A->B and B->A form a cycle if combined.
+            {'id': 'e1', 'type': 'tree_parent', 'source': 'P', 'target': 'C', 'supports': [{
+                'scope_ref': 'public', 'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['p'], 'target_key_columns': ['c']},
+            }]},
+            {'id': 'e2', 'type': 'l1_parent_of_l2', 'source': 'P', 'target': 'C', 'supports': [{
+                'scope_ref': 'public', 'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['p'], 'target_key_columns': ['c']},
+            }]},
+            {'id': 'e3', 'type': 'tree_parent', 'source': 'A', 'target': 'B', 'supports': [{
+                'scope_ref': 'public', 'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['p'], 'target_key_columns': ['c']},
+            }]},
+            {'id': 'e4', 'type': 'l1_parent_of_l2', 'source': 'B', 'target': 'A', 'supports': [{
+                'scope_ref': 'public', 'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {'source': {'source_id': 's', 'schema': 'public', 'table': 't'},
+                               'source_key_columns': ['p'], 'target_key_columns': ['c']},
+            }]},
+        ],
+    }
+    cyc_stats = coalesce_verified_relations(cyclic_graph, mode='coalesce_verified_hierarchy')
+    assert cyc_stats['collapsed_hierarchy_edges'] == 0 and len(cyclic_graph['edges']) == 4
+
+
+def test_validate_graph_draft_emits_hierarchy_relation_split_advice_and_policy_inheritance(tmp_path):
+    from lightgraph.construction.tools import ConstructionTools
+    from lightgraph.construction.workflow import effective_merge_policy
+    from lightgraph.construction.workspace import dump_yaml
+    from lightgraph.runtime.config import MergePolicyConfig, RunConfig, WorkflowConfig, WorkflowMergeNodeConfig
+
+    csv_path = tmp_path / 'sheet1.csv'
+    csv_path.write_text(
+        'L1_CODE,L1_NAME,L2_CODE,L2_NAME,L3_CODE,L3_NAME\n'
+        'R1,收入,R2,净收入,R3,产品净收入\n',
+        encoding='utf-8',
+    )
+    config = RunConfig(
+        sources=[{
+            'id': 's1', 'kind': 'csv_file', 'path': str(csv_path),
+            'encoding': 'utf-8', 'delimiter': ',', 'header': True,
+            'null_values': [''], 'type_inference': 'text', 'table_name': 'sheet1',
+        }],
+        model={'mode': 'in_environment'},
+        workflow=WorkflowConfig(
+            enabled=True,
+            merge_policy=MergePolicyConfig(relation_fusion_mode='coalesce_verified_hierarchy'),
+            merge_nodes=[
+                WorkflowMergeNodeConfig(node_id='m_inherit', merge_policy=MergePolicyConfig(shared_entity_types=['X'])),
+                WorkflowMergeNodeConfig(node_id='m_override', merge_policy=MergePolicyConfig(relation_fusion_mode='preserve')),
+            ],
+        ),
+    )
+    assert effective_merge_policy(config).relation_fusion_mode == 'coalesce_verified_hierarchy'
+    assert effective_merge_policy(config, config.workflow.merge_nodes[0]).relation_fusion_mode == 'coalesce_verified_hierarchy'
+    assert effective_merge_policy(config, config.workflow.merge_nodes[1]).relation_fusion_mode == 'preserve'
+
+    tools = ConstructionTools(config, tmp_path / 'construction')
+    try:
+        meta = tools.call('inspect_source', table='s1:public.sheet1', operation='get_metadata')
+        bind = {'source_id': 's1', 'table': 'sheet1', 'applicability': {'status': 'global'}}
+        split_draft = {
+            'draft_id': 'sheet_tree',
+            'evidence_refs': [meta['evidence_ref']],
+            'entities': [{
+                'type': 'report_item', 'key_names': ['report_item_code'],
+                'mappings': [
+                    {**bind, 'key_columns': ['L1_CODE'], 'label_column': 'L1_NAME'},
+                    {**bind, 'key_columns': ['L2_CODE'], 'label_column': 'L2_NAME'},
+                    {**bind, 'key_columns': ['L3_CODE'], 'label_column': 'L3_NAME'},
+                ],
+            }],
+            'relations': [
+                {'type': 'l1_parent_of_l2', 'source_type': 'report_item', 'target_type': 'report_item',
+                 'hierarchy_orientation': 'parent_to_child',
+                 'mappings': [{**bind, 'source_key_columns': ['L1_CODE'], 'target_key_columns': ['L2_CODE']}]},
+                {'type': 'l2_parent_of_l3', 'source_type': 'report_item', 'target_type': 'report_item',
+                 'hierarchy_orientation': 'parent_to_child',
+                 'mappings': [{**bind, 'source_key_columns': ['L2_CODE'], 'target_key_columns': ['L3_CODE']}]},
+            ],
+        }
+        assert tools.call('save_graph_draft', yaml_text=dump_yaml(split_draft))['status'] == 'ok'
+        val = tools.call('validate_graph_draft', draft_id='sheet_tree')
+        assert val['passed']
+        assert val['quality_advice'] == []
+        assert len(val['hierarchy_relation_advice']) == 1
+        assert val['hierarchy_relation_advice'][0]['code'] == 'split_hierarchy_relation_types'
+        assert val['hierarchy_relation_advice'][0]['relation_types'] == ['l1_parent_of_l2', 'l2_parent_of_l3']
+
+        # Consolidating into 1 relation type with 2 mappings clears the warning.
+        unified_draft = deepcopy(split_draft)
+        unified_draft['relations'] = [{
+            'type': 'report_item_parent_of', 'source_type': 'report_item', 'target_type': 'report_item',
+            'hierarchy_orientation': 'parent_to_child',
+            'mappings': [
+                {**bind, 'source_key_columns': ['L1_CODE'], 'target_key_columns': ['L2_CODE']},
+                {**bind, 'source_key_columns': ['L2_CODE'], 'target_key_columns': ['L3_CODE']},
+            ],
+        }]
+        assert tools.call('save_graph_draft', yaml_text=dump_yaml(unified_draft))['status'] == 'ok'
+        val2 = tools.call('validate_graph_draft', draft_id='sheet_tree')
+        assert val2['passed']
+        assert 'hierarchy_relation_advice' not in val2
+    finally:
+        tools.close()
 
 
 

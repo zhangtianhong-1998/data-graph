@@ -849,6 +849,14 @@ def _merge_contributor_nodes_and_edges(
             emit_candidates=policy.emit_alignment_candidates, reviewed_pairs=reviewed_pairs, review_stats=review_stats,
             model_groups=model_groups, projection_stats=projection_stats,
             deduplicate_changed=not (fusion or retained_labels), observed_remap=final_remap)
+    relation_fusion_stats = None
+    if not independent_outputs and policy.relation_fusion_mode != 'preserve':
+        from .relation_fusion import coalesce_verified_relations
+        relation_fusion_stats = coalesce_verified_relations(
+            result,
+            mode=policy.relation_fusion_mode,
+            deduplicate_changed=not (fusion or retained_labels),
+        )
     if observe_node_lineage is not None:
         outputs = {n['id'] for n in result['nodes']}
         for kind, owner, original_id, row in observed_rows:
@@ -903,6 +911,8 @@ def _merge_contributor_nodes_and_edges(
         counts['reviewed_key_pairs'] = dict(review_stats)
     if projection_stats is not None:
         counts['model_verified_projections'] = projection_stats
+    if relation_fusion_stats is not None:
+        counts['relation_fusion'] = relation_fusion_stats
     result['fusion_diagnostics'] = counts
     derive_display_graph(result, copy=False)
     record_namespace(result, source_namespaces, source_groups)

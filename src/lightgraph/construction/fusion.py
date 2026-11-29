@@ -125,6 +125,13 @@ def remap_graph_endpoints(graph, remap, *, self_contained, record_fusion=False):
         edge['id'] = relation_identity(edge)
 
 
+def _is_declared_self_hierarchy(relation):
+    """Self-referencing hierarchy relations have formal orientation semantics independent of prose wording."""
+    return (bool(relation.get('source_type'))
+            and relation.get('source_type') == relation.get('target_type')
+            and relation.get('hierarchy_orientation') in ('parent_to_child', 'child_to_parent'))
+
+
 def mark_relation_meanings(graphs):
     """Preserve distinct source explanations until the relation definitions have been aligned."""
     contracts = defaultdict(list)
@@ -135,8 +142,14 @@ def mark_relation_meanings(graphs):
             structural = {k: v for k, v in relation.items() if k != 'relation_meaning_digest'}
             contracts[canonical(definition_contract(structural))].append(relation)
     for relations in contracts.values():
+        has_existing_digest = any('relation_meaning_digest' in r for r in relations)
+        if not has_existing_digest and all(_is_declared_self_hierarchy(r) for r in relations):
+            # Structurally identical self-referencing hierarchies (same type, endpoint type,
+            # hierarchy_orientation, acyclic, allow_self_links) share formal direction semantics;
+            # differing prose descriptions across parallel branches should not fork them into __def_ variants.
+            continue
         descriptions = [' '.join((r.get('description') or '').split()) for r in relations]
-        if len(set(descriptions) - {''}) > 1 or any('relation_meaning_digest' in r for r in relations):
+        if len(set(descriptions) - {''}) > 1 or has_existing_digest:
             for relation, description in zip(relations, descriptions, strict=True):
                 # A qualified publication still owns this meaning when its
                 # display text is later abbreviated or omitted.

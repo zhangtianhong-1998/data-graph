@@ -379,6 +379,8 @@ class MergePolicyConfig(StrictModel):
             data.pop('verified_projection_rules', None)
         if not self.reviewed_key_pairs:
             data.pop('reviewed_key_pairs', None)  # Historical checkpoint policy digests.
+        if self.relation_fusion_mode == 'preserve':
+            data.pop('relation_fusion_mode', None)  # Preserve historical checkpoint policy digests.
         for rule in data.get('reviewed_key_pairs', []):
             for binding in rule['projections']:
                 if 'schema_name' in binding:
@@ -390,6 +392,10 @@ class MergePolicyConfig(StrictModel):
     shared_identity_domains: dict[str, list[str]] = Field(default_factory=dict, max_length=128)
     shared_entity_types: list[str] = Field(default_factory=list, max_length=128)
     emit_alignment_candidates: bool = True
+    relation_fusion_mode: Literal['preserve', 'coalesce_verified_hierarchy', 'coalesce_verified'] = Field(
+        default='preserve',
+        description="Controls whether verified equivalent relations between already-merged endpoints are coalesced "
+                    "into one canonical relation while preserving all supports, scopes, and endpoint origins.")
     fusion_policy: FusionPolicyConfig | None = Field(default=None,
         description="Explicit versioned fusion rules. Null preserves legacy low-level merge behavior; workflow execution inherits the project policy.")
 

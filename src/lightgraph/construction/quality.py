@@ -200,3 +200,44 @@ def entity_business_scope_advice(draft):
                            '按项目/组织/时期限定的表请声明 scoped 并绑定对应列，再重新验证发布。',
         })
     return advice
+
+
+def hierarchy_relation_split_advice(draft):
+    """Warn when one table's self-referencing hierarchy is split across multiple relation types (e.g. l1_parent_of_l2..)."""
+    if not isinstance(draft, GraphDraft):
+        draft = GraphDraft.model_validate(draft)
+    by_table = defaultdict(list)
+    for index, relation in enumerate(draft.relations):
+        if relation.source_type != relation.target_type:
+            continue
+        if relation.hierarchy_orientation not in ('parent_to_child', 'child_to_parent'):
+            continue
+        tables = set()
+        for mapping in relation.mappings:
+            if (getattr(mapping, 'source_lookup', None) is not None
+                    or getattr(mapping, 'target_lookup', None) is not None
+                    or getattr(mapping, 'source_metadata', None) is not None
+                    or getattr(mapping, 'target_metadata', None) is not None):
+                continue
+            tables.add((mapping.source_id, mapping.schema_name, mapping.table))
+        for table in tables:
+            by_table[relation.source_type, table].append((index, relation.type, relation.hierarchy_orientation))
+    advice = []
+    for (entity_type, (sid, schema, table)), entries in sorted(by_table.items()):
+        rel_types = sorted({rel_type for _, rel_type, _ in entries})
+        if len(rel_types) < 2:
+            continue
+        advice.append({
+            'code': 'split_hierarchy_relation_types',
+            'severity': 'warning',
+            'entity_type': entity_type,
+            'table': f'{sid}.{schema}.{table}',
+            'relation_types': rel_types,
+            'orientations': sorted({orientation for _, _, orientation in entries}),
+            'relation_indexes': sorted({index for index, _, _ in entries}),
+            'message': '同一张表的同构父子层级被拆分成了多个关系类型（如按 L1→L2、L2→L3 拆分），'
+                       '会在同一对父子节点间生成多条平行冗余边，并阻碍跨单元关系融合。',
+            'next_action': '请将同一层级体系的相邻层映射合并到 1 个父子关系类型（如 `<entity>_parent_of`，'
+                           '统一 `hierarchy_orientation: parent_to_child`），把各层相邻列对写入同一关系的 `mappings` 列表后重新验证发布。',
+        })
+    return advice
