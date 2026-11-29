@@ -2046,4 +2046,90 @@ def test_projection_proposals_ignore_verified_hierarchy_position_slot_constants_
         assert bad_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 1}
 
 
+@pytest.mark.parametrize('same_rel_desc', [False, True])
+def test_same_entity_type_cross_unit_hierarchy_replay_collapses_and_keeps_same_unit_competing_guard(same_rel_desc):
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in (
+            'REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME',
+            'REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME',
+            'REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME',
+        )
+    ])
+    rows = [
+        ('L1_01', '财务收入', 'L2_01', '净销售收入', 'L3_01', '产品净收入'),
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_02', '坏账准备'),
+    ]
+    bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+
+    def make_branch(owner, *, with_slots=False, rel_desc='报表项父子层级关系'):
+        levels = [
+            ('REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME', 'L1'),
+            ('REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME', 'L2'),
+            ('REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME', 'L3'),
+        ]
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [{
+                'type': 'report_item', 'key_names': ['report_item_code'], 'identity_scope': 'unknown',
+                'mappings': [
+                    {**bind, 'key_columns': [kc], 'label_column': lc,
+                     **({'constant_properties': {'tree_position_slot': slot}} if with_slots else {})}
+                    for kc, lc, slot in levels
+                ],
+            }],
+            'relations': [{
+                'type': 'report_item_parent_child', 'source_type': 'report_item', 'target_type': 'report_item',
+                'description': rel_desc, 'hierarchy_orientation': 'parent_to_child',
+                'mappings': [
+                    {**bind, 'source_key_columns': [a], 'target_key_columns': [b],
+                     **({'constant_properties': {'parent_position_slot': sa, 'child_position_slot': sb}}
+                        if with_slots else {})}
+                    for (a, _, sa), (b, _, sb) in zip(levels, levels[1:])
+                ],
+            }],
+        }
+        with MemorySource([sheet], {sheet.qualified_name: rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet])
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1, access_fingerprint=f'fp_{owner}')
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': graph, 'evidence_records': {}}
+
+    e1 = make_branch('extract_1', with_slots=False, rel_desc='报表项父子层级关系')
+    e2 = make_branch('extract_2', with_slots=True,
+                     rel_desc='报表项父子层级关系' if same_rel_desc else '财务报表项目上下级层级关系')
+    merged = merge_construction_graphs([e1, e2])
+    assert merged == merge_construction_graphs([e2, e1])
+    assert len(merged['nodes']) == 5
+    assert merged['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 5
+    diag = merged['fusion_diagnostics']['hierarchy_replay_diagnostics']
+    assert diag['accepted_groups'] == 5
+    assert diag['groups_rejected_during_endpoint_remap'] == 0
+    assert diag['rejected_physical_sets'] == {}
+    # Every input edge fact is preserved (either 4 coalesced dual-contributor edges or 8 specialized edges).
+    if same_rel_desc:
+        assert len(merged['edges']) == 4
+        assert all({s['contributor_id'] for s in e['supports']} == {'extract_1', 'extract_2'} for e in merged['edges'])
+    else:
+        assert len(merged['edges']) == 8
+    # Republication of the merged graph must be idempotent and preserve edge IDs & supports.
+    republished = merge_construction_graphs([{'kind': 'merged', 'contributor_id': 'tree', 'graph': merged}])
+    assert len(republished['nodes']) == 5
+    assert {e['id'] for e in republished['edges']} == {e['id'] for e in merged['edges']}
+
+    # Negative guard: two competing instances of the SAME type inside ONE unit must still be rejected.
+    if not same_rel_desc:
+        dup_e1 = deepcopy(e1)
+        dup_node = deepcopy(dup_e1['graph']['nodes'][0])
+        dup_node['id'] += '_competing'
+        dup_e1['graph']['nodes'].append(dup_node)
+        dup_merged = merge_construction_graphs([dup_e1, e2])
+        assert dup_merged['fusion_diagnostics']['hierarchy_replay_diagnostics']['rejected_physical_sets'].get(
+            'competing_instances_in_one_type') == 1
+
+
+
 

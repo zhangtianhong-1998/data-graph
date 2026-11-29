@@ -629,7 +629,13 @@ def _verified_groups(graph, excluded_types, stats, physical_sets, trace=None, re
         # at every observed (key_columns, label_column) slot matching verbatim across peers.
         # Within-slot ambiguity (2+ labels at one slot) and mixed-vs-uniform bridging remain rejected.
         single_name = [peers for peers in slot_groups.values() if len(peers) > 1]
-        eligible_groups = [peers for peers in single_name if len({nodes[i]['type'] for i in peers}) == len(peers)]
+        # Reject multiple competing instances of the same type within one contributor unit,
+        # while allowing independent units that cleanly chose the same entity type name
+        # (e.g. both extract_1 and extract_2 naming a shared catalog 'report_item') to reconcile.
+        eligible_groups = [
+            peers for peers in single_name
+            if len({(members[i].unit, nodes[i]['type']) for i in peers}) == len(peers)
+        ]
         if not complete_key:
             reason = 'overlapping_projection_sets'
         elif not single_name:
@@ -783,6 +789,86 @@ def _unresolved_members(graph):
     return blocked
 
 
+def _edge_contributors(edge):
+    supports = edge.get('supports') or ()
+    if not supports:
+        return None
+    owners = set()
+    for support in supports:
+        origins = support.get('execution_origins') or ()
+        if origins:
+            for origin in origins:
+                cid = origin.get('contributor_id') or support.get('contributor_id')
+                if not cid:
+                    return None
+                owners.add(cid)
+        else:
+            cid = support.get('contributor_id')
+            if not cid:
+                return None
+            owners.add(cid)
+    return frozenset(owners) if owners else None
+
+
+def _can_coalesce_cross_unit_edges(colliding):
+    """Allow identical remapped edges from disjoint contributors to combine supports safely.
+
+    Same-contributor collisions (e.g. two distinct edges in one unit collapsing into one)
+    and collisions with unchanged non-canonical legacy edge IDs remain strictly rejected.
+    """
+    if not all(is_canonical for _, _, _, is_canonical in colliding):
+        return False
+    first_edge, first_new = colliding[0][1], colliding[0][2]
+    if any(edge['type'] != first_edge['type'] or new != first_new for _, edge, new, _ in colliding):
+        return False
+    seen = set()
+    for _, edge, _, _ in colliding:
+        owners = _edge_contributors(edge)
+        if not owners or not seen.isdisjoint(owners):
+            return False
+        seen.update(owners)
+    return True
+
+
+def _coalesce_duplicate_edges(graph, *, deduplicate_changed=False):
+    """Merge identical remapped cross-unit edges while preserving every support and lineage record."""
+    by_id = defaultdict(list)
+    for edge in graph['edges']:
+        by_id[edge['id']].append(edge)
+    if all(len(group) == 1 for group in by_id.values()):
+        return
+    merged = []
+    for eid in sorted(by_id):
+        group = by_id[eid]
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        ordered = sorted(group, key=canonical)
+        target = deepcopy(ordered[0])
+        for incoming in ordered[1:]:
+            for field in ('supports', 'provenance'):
+                if incoming.get(field):
+                    dest = target.setdefault(field, [])
+                    seen = {canonical(v) for v in dest}
+                    for value in incoming[field]:
+                        token = canonical(value)
+                        if token not in seen:
+                            seen.add(token)
+                            dest.append(value)
+            for key, values in (incoming.get('properties') or {}).items():
+                dest = target.setdefault('properties', {}).setdefault(key, [])
+                seen = {canonical(v) for v in dest}
+                for value in values:
+                    token = canonical(value)
+                    if token not in seen:
+                        seen.add(token)
+                        dest.append(value)
+        if deduplicate_changed:
+            deduplicate_supports(target)
+        merged.append(target)
+    graph['edges'] = merged
+
+
 def _compatible_remaps(graph, batches, nodes):
     """Retain groups whose edges keep distinct identities and do not introduce new self-links."""
     from .observed_identity import contradictory_qualifiers
@@ -807,10 +893,10 @@ def _compatible_remaps(graph, batches, nodes):
             if new != old and new[0] == new[1] and old[0] != old[1]:
                 rejected.update(changed)
             key = relation_identity({**edge, 'source': new[0], 'target': new[1]})
-            ids_by_edge[key].append(changed)
+            ids_by_edge[key].append((changed, edge, new, True))
             if new == old and edge['id'] != key:
                 # Unchanged historical edges retain their published ID.
-                ids_by_edge[edge['id']].append(changed)
+                ids_by_edge[edge['id']].append((changed, edge, new, False))
         acyclic = {d['type'] for d in graph['definitions']['relations'] if d.get('acyclic')}
         affected = {e['type'] for e in graph['edges'] if e['type'] in acyclic and
                     any(owners.get(e[end], e[end]) != e[end] for end in ('source', 'target'))}
@@ -828,8 +914,8 @@ def _compatible_remaps(graph, batches, nodes):
                     if not result['complete'] or edge['id'] in cyclic:
                         rejected.update(owners[edge[end]] for end in ('source', 'target') if edge[end] in owners)
         for colliding in ids_by_edge.values():
-            if len(colliding) > 1:
-                rejected.update(set.union(*colliding))
+            if len(colliding) > 1 and not _can_coalesce_cross_unit_edges(colliding):
+                rejected.update(set.union(*(c for c, *_ in colliding)))
         if not rejected:
             break
         owners = {n: target for n, target in owners.items() if target not in rejected}
@@ -1094,6 +1180,7 @@ def reconcile_hierarchy_projections(graph, *, excluded_types=(), diagnostics=Non
         record_input_edge(edge, original, stage='before_hierarchy_replay')
         if deduplicate_changed and edge_reference(edge) != original:
             deduplicate_supports(edge)
+    _coalesce_duplicate_edges(graph, deduplicate_changed=deduplicate_changed)
     graph['edges'].sort(key=lambda e: e['id'])
     retired_types = {nodes[i]['type'] for i in remap}
     used_types = {n['type'] for n in graph['nodes']}
