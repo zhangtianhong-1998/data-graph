@@ -336,8 +336,8 @@ def build_unit_config(
         '单列编码唯一时勿将名称列塞入 `key_columns`；所有实体与关系映射均须显式填写 `applicability`（通用目录/维度/全局事实表一律填 `applicability: {status: global}`，'
         '切勿遗漏留默认 `unknown` 造成跨单元分叉）与 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）；'
         '同一张表的多层自引用父子层级（如 `L1..L5`）必须合并为 1 个父子关系类型并写入多个 `mappings`，严禁按层级拆成多个关系类型；'
-        '只要数据文档（含单表中文说明）明确说明了统一企业编码体系，即声明 `identity_scope: global`、'
-        '`identity_domain`、`identity_evidence_refs` 与逐字 `identity_explanations`（无文档佐证的私有表保持默认 `identity_scope: unknown`）。'
+        '只要数据文档（含单表中文说明、或“字段引用关系”/标准域引用表）明确说明了统一企业编码体系或标准域，即声明 `identity_scope: global`、'
+        '`identity_domain`（如 `<标准域>-<引用字段>`）并引用对应文档章节 `identity_evidence_refs`（自然语言条款另补逐字 `identity_explanations`；无文档佐证的私有表保持默认 `identity_scope: unknown`）。'
         + shared_note
     )
     if unit.goal_markdown and unit.goal_markdown.strip():
@@ -628,6 +628,10 @@ def effective_merge_policy(config, node=None):
             and 'relation_fusion_mode' not in node_policy.model_fields_set
             and workflow_policy.relation_fusion_mode != 'preserve'):
         policy.relation_fusion_mode = workflow_policy.relation_fusion_mode
+    if (node_policy is not None
+            and 'cross_table_alignment_mode' not in node_policy.model_fields_set
+            and workflow_policy.cross_table_alignment_mode != 'strict_contract'):
+        policy.cross_table_alignment_mode = workflow_policy.cross_table_alignment_mode
     inherited = policy.fusion_policy or workflow_policy.fusion_policy
     if inherited is None and policy.conflict_mode == "strict" and "fusion_policy" not in config.model_fields_set:
         inherited = config.fusion_policy.model_copy(update={"label_conflict_policy": "strict"})

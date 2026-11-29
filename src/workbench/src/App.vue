@@ -252,6 +252,13 @@ function workflowRelationSummary(node: WorkflowMergeNodeState) {
     const stage = node.delta_merge_counts ? '补充抽取后合并' : '合并'
     lines.push(`${stage}关系记录 ${counts.input_edges} → ${counts.output_edges} 条`)
   }
+  const rf = counts?.relation_fusion
+  if (rf && ((rf.collapsed_hierarchy_edges || 0) > 0 || (rf.collapsed_ordinary_edges || 0) > 0)) {
+    const groups = (rf.fused_hierarchy_groups || 0) + (rf.fused_ordinary_groups || 0)
+    const collapsed = (rf.collapsed_hierarchy_edges || 0) + (rf.collapsed_ordinary_edges || 0)
+    const retired = rf.retired_relation_definitions ? `，清理 ${rf.retired_relation_definitions} 个重复关系定义` : ''
+    lines.push(`关系融合合并 ${groups} 组，减少 ${collapsed} 条冗余平行边${retired}`)
+  }
   if (counts?.output_directed_endpoint_pairs != null && counts.output_multi_edge_pairs != null &&
       counts.output_endpoint_pair_excess != null && counts.output_self_loop_edges != null) {
     lines.push(`有向端点对 ${counts.output_directed_endpoint_pairs} 组，其中 ${counts.output_multi_edge_pairs} 组有多条关系`,

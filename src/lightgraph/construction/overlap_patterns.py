@@ -307,10 +307,19 @@ def _group_alias_pairs(sources, pairs, inputs_by_owner):
     return sorted(groups, key=lambda item: (-item[1], item[0]))
 
 
+_FATAL_ALIAS_PROBLEMS = frozenset({
+    'incomplete_typed_identity',
+    'incomplete_source_binding',
+    'previous_identity_decision_or_inheritance',
+    'unverified_contributor',
+    'source_cell_conflict',
+})
+
+
 def _cross_table_name_candidates(families, family_rows, read_counts, inputs_by_owner):
     """Bounded inverted index for differently named complete keys. Never issues a rule."""
-    sources = [(f, next(iter(f.by_source))) for f in families.values()
-               if len(f.by_source) == 1 and not f.problems]
+    sources = [(f, sorted(f.by_source)) for f in families.values()
+               if 1 <= len(f.by_source) <= MAX_MEMBERS and not (f.problems & _FATAL_ALIAS_PROBLEMS)]
     sources.sort(key=lambda entry: (entry[0].owner, entry[0].name))
     stats = {'status': 'complete', 'high_frequency_keys_suppressed': 0, 'observations_read': 0,
              'comparisons': 0, 'omitted_patterns': 0}
@@ -322,7 +331,7 @@ def _cross_table_name_candidates(families, family_rows, read_counts, inputs_by_o
     for group in widths.values():
         possible = possibly_overlapping(group, 'alias_filter')
         if (len({sources[i][0].names for i in possible}) < 2
-                or len({sources[i][1][:3] for i in possible}) < 2):
+                or len({b[:3] for i in possible for b in sources[i][1]}) < 2):
             continue
         # Raw-key occurrence counts suppress common weak codes even if the
         # other sources disagreed on their labels. Read those postings only
@@ -357,9 +366,13 @@ def _cross_table_name_candidates(families, family_rows, read_counts, inputs_by_o
                 stats['status'] = 'comparison_budget_exceeded'
                 return [], stats
             stats['comparisons'] += 1
-            left, left_source = sources[i]
-            right, right_source = sources[j]
-            if left_label != right_label or left.names == right.names or left_source[:3] == right_source[:3]:
+            left, left_bindings = sources[i]
+            right, right_bindings = sources[j]
+            left_tables = {b[:3] for b in left_bindings}
+            right_tables = {b[:3] for b in right_bindings}
+            if (left_label != right_label or left.names == right.names
+                    or (left_tables == right_tables and len(left_tables) == 1)
+                    or ((len(left_bindings) > 1 or len(right_bindings) > 1) and left.owner == right.owner)):
                 continue
             pairs[i, j][cell] = (left_label, left_scope if left_scope == right_scope else None)
     qualified = {pair: witnesses for pair, witnesses in pairs.items()
@@ -646,8 +659,29 @@ def analyze_indexed_overlap_patterns(contributors, policy=None):
         reasons.add('cross_source_identity_unverified')
         pair_coverage = ([{'member_indexes': [i, j], 'overlapping_keys': count}
                           for i, j in combinations(range(len(peers)), 2)] if len(peers) > 2 else None)
-        record('entity', 'same_typed_keys_and_names_across_sources', [f.descriptor() for f, _ in peers],
-               [_public_source(binding) for _, binding in peers], count, sorted(reasons), pair_coverage=pair_coverage)
+        is_multi = any(len(bindings) > 1 for _, bindings in peers)
+        if not is_multi:
+            record('entity', 'same_typed_keys_and_names_across_sources', [f.descriptor() for f, _ in peers],
+                   [_public_source(bindings[0]) for _, bindings in peers], count, sorted(reasons), pair_coverage=pair_coverage)
+        else:
+            all_bindings = sorted({b for _, bindings in peers for b in bindings})
+            if len(all_bindings) > MAX_MEMBERS:
+                summary['omitted_patterns'] += 1
+                continue
+            peer_families = [f for f, _ in peers]
+            pending = [family_rows[f.owner, f.name] for f in peer_families if (f.owner, f.name) not in loaded]
+            evidenced = None
+            if not pending or reserve(sum(row['key_count'] for row in pending), sum(row['witness_count'] for row in pending)):
+                for family in peer_families:
+                    slot = family.owner, family.name
+                    if slot not in loaded:
+                        load_family_evidence(family, family_rows[slot]['evidence'])
+                        loaded.add(slot)
+                        counts['family_sections'] += 1
+                evidenced = peer_families
+            record('entity', 'same_typed_keys_and_names_across_sources', [f.descriptor() for f in peer_families],
+                   [_public_source(b) for b in all_bindings], count, sorted(reasons), pair_coverage=pair_coverage,
+                   evidenced_families=evidenced)
     for (src, schema, table, left, right), pairs in sorted(relations.items()):
         if len(pairs) > MAX_MEMBERS:
             summary['omitted_patterns'] += 1

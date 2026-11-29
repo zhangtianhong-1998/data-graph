@@ -45,6 +45,8 @@ export interface FusionPolicy {
   version: 1; label_conflict_policy: 'retain_variants' | 'strict' | 'quarantine'
   entity_rules: EntityFusionRule[]
 }
+export type RelationFusionMode = 'preserve' | 'coalesce_verified_hierarchy' | 'coalesce_verified'
+export type CrossTableAlignmentMode = 'strict_contract' | 'same_source_verified_names'
 export interface MergePolicyConfig {
   reviewed_key_pairs?: Array<{
     approval_ref: string
@@ -54,10 +56,12 @@ export interface MergePolicyConfig {
     observation_digests: string[]
   }>
   fusion_policy?: FusionPolicy | null
-  shared_entity_types: string[]
-  authority_sources: string[]
-  conflict_mode: 'quarantine' | 'strict'
-  emit_alignment_candidates: boolean
+  shared_entity_types?: string[]
+  authority_sources?: string[]
+  conflict_mode?: 'quarantine' | 'strict'
+  emit_alignment_candidates?: boolean
+  relation_fusion_mode?: RelationFusionMode
+  cross_table_alignment_mode?: CrossTableAlignmentMode
 }
 export interface WorkflowMergeNodeConfig {
   node_id: string
@@ -110,6 +114,14 @@ export interface WorkflowMergeCounts {
   source_replay_collapsed_nodes?: number
   observed_dictionary_collapsed_nodes?: number
   hierarchy_replay_collapsed_nodes?: number
+  relation_fusion?: {
+    mode: string
+    fused_hierarchy_groups: number
+    collapsed_hierarchy_edges: number
+    fused_ordinary_groups: number
+    collapsed_ordinary_edges: number
+    retired_relation_definitions: number
+  }
 }
 export interface WorkflowMergeNodeState {
   node_id: string

@@ -563,6 +563,7 @@ def _observation(node, definition, binding, index, own, *, layouts=None):
     result.identity_scope = definition.get('identity_scope', 'unknown')
     result.identity_domain = definition.get('identity_domain')
     result.identity_boundary = canonical(node.get('identity_context'))
+    ic = node.get('identity_context') or {}
     if result.registries:
         # Each dictionary can name the directory and its physical key differently.
         # The registry proof binds the ordered key roles in both dictionaries.
@@ -575,6 +576,7 @@ def _observation(node, definition, binding, index, own, *, layouts=None):
         result.reason = 'conflicting_or_unbound_columns'
         return result
     signature, result.attributes = physical
+    result.same_source_boundary = (signature[-1], canonical(ic.get('dimensions') or {}), ic.get('status') == 'scoped')
     result.boundaries = (signature[-1], canonical(node.get('identity_context')),
                          tuple(sorted({_conditions(s) for s in own})))
     result.cross_table_boundaries = (signature[-1], canonical(node.get('identity_context')),
@@ -651,15 +653,15 @@ def _grant_covers(member, binding, data, grant):
     return True
 
 
-def _contracts_compatible(members, physical, registry):
+def _contracts_compatible(members, physical, registry, *, same_source_names=False):
     if all(m.contract == members[0].contract for m in members):
         return True
     if registry and all(m.registry_contract == members[0].registry_contract for m in members):
         return True
-    if physical and all(m.physical_contract == members[0].physical_contract for m in members):
-        # On the same physical table and key columns, allow an undeclared branch
-        # ('unknown' / None) to align with a global-domain declaration while still
-        # rejecting conflicting non-empty domains or scoped-vs-unscoped mismatches.
+    if (physical or same_source_names) and all(m.physical_contract == members[0].physical_contract for m in members):
+        # On the same physical table (or verified same-source key-name alignment),
+        # allow an undeclared branch ('unknown' / None) to align with a global-domain
+        # declaration while rejecting conflicting non-empty domains or scoped mismatches.
         scopes = {m.identity_scope for m in members}
         domains = {m.identity_domain for m in members if m.identity_domain}
         if len(domains) <= 1 and ('scoped' not in scopes or scopes == {'scoped'}):
@@ -667,23 +669,30 @@ def _contracts_compatible(members, physical, registry):
     return False
 
 
-def _compare_observations(members, physical, *, independent_grants=False):
+def _compare_observations(members, physical, *, independent_grants=False, same_source_names=False, equal_access=False):
     if reason := next((m.reason for m in members if m.reason), None):
         return reason, None
     registry = bool(set.intersection(*(m.registries for m in members)))
     common_identity = registry or bool(set.intersection(*(m.sections for m in members)))
-    separate_observations = not physical and independent_grants and common_identity
-    if not _contracts_compatible(members, physical, registry):
+    cross_table_verified = common_identity or same_source_names
+    separate_observations = (
+        not physical
+        and ((independent_grants and common_identity) or same_source_names)
+    )
+    if not _contracts_compatible(members, physical, registry, same_source_names=same_source_names):
         return 'incompatible_identity_contract', None
     boundaries = [
-        m.identity_boundary if separate_observations
-        else (m.cross_table_boundaries if (not physical and common_identity) else m.boundaries)
+        m.same_source_boundary if (separate_observations and same_source_names and not common_identity)
+        else m.identity_boundary if separate_observations
+        else (m.cross_table_boundaries if (not physical and cross_table_verified) else m.boundaries)
         for m in members
     ]
     if any(boundary != boundaries[0] for boundary in boundaries):
         return 'different_source_or_scope', None
     basis = 'same_physical_projection' if physical else 'shared_versioned_key_section'
-    if not physical and registry and not set.intersection(*(m.sections for m in members)):
+    if not physical and not common_identity and same_source_names:
+        basis = 'same_source_verified_key_names'
+    elif not physical and registry and not set.intersection(*(m.sections for m in members)):
         basis = ('shared_business_key_explanation' if set.intersection(*(m.interpretations for m in members))
                  else 'shared_versioned_registry')
     role_slot = 0 if physical else 1
@@ -703,7 +712,7 @@ def _compare_observations(members, physical, *, independent_grants=False):
             else:
                 return 'different_relation_or_neighbor', None
     expected_ancestors = [
-        m.semantic_ancestors if (not physical and common_identity)
+        m.semantic_ancestors if (not physical and cross_table_verified)
         else (m.hierarchy_ancestors if hierarchy_match else m.ancestors)
         for m in members
     ]
@@ -728,7 +737,38 @@ def _observation_mismatch(members, physical):
     return _compare_observations(members, physical)[0]
 
 
-def _verify(pid, bindings, data, blocked):
+_SAME_SOURCE_MIN_MATCHED_KEYS = 2
+_SAME_SOURCE_MIN_DISTINCT_LABELS = 2
+_SAME_SOURCE_MIN_NAME_AGREEMENT = 0.85
+
+
+def _same_source_name_precision_ok(shared, tables):
+    """Require high-precision verbatim code+name agreement across the overlapping key population."""
+    matched = conflicting = 0
+    distinct_labels = set()
+    for key in shared:
+        entries = [table[key] for table in tables]
+        if any(len(peers) != 1 for peers in entries):
+            continue
+        members = [peers[0] for peers in entries]
+        if any(m.reason == 'missing_or_conflicting_names' for m in members):
+            conflicting += 1
+            continue
+        if any(not m.label for m in members):
+            continue
+        if all(m.label == members[0].label for m in members):
+            matched += 1
+            distinct_labels.add(members[0].label)
+        else:
+            conflicting += 1
+    total = matched + conflicting
+    return (matched >= _SAME_SOURCE_MIN_MATCHED_KEYS
+            and len(distinct_labels) >= _SAME_SOURCE_MIN_DISTINCT_LABELS
+            and total > 0
+            and (matched / total) >= _SAME_SOURCE_MIN_NAME_AGREEMENT)
+
+
+def _verify(pid, bindings, data, blocked, *, cross_table_mode='strict_contract'):
     counts = Counter()
     report = {'pattern_id': pid, 'status': 'review', 'reason': None, 'overlapping_keys': 0,
               'matched_key_names': 0, 'verified_groups': 0, 'verified_groups_by_basis': {}, 'rejected_keys_by_reason': counts}
@@ -764,6 +804,12 @@ def _verify(pid, bindings, data, blocked):
         return report, {}
     shared = set.intersection(*(set(table) for table in tables))
     report['overlapping_keys'] = len(shared)
+    same_source_names_ok = (
+        not physical and not different_axes
+        and cross_table_mode == 'same_source_verified_names'
+        and len({p.source_id for p in bindings}) == 1
+        and _same_source_name_precision_ok(shared, tables)
+    )
     groups = {}
     for key in shared:
         entries = [table[key] for table in tables]
@@ -777,14 +823,19 @@ def _verify(pid, bindings, data, blocked):
         report['matched_key_names'] += 1
         grant_issues = [_observation_grant(m, p, data) for m, p in zip(members, bindings, strict=True)]
         checked_grants = not any(grant_issues)
-        mismatch, basis = _compare_observations(members, physical, independent_grants=checked_grants)
         shared_section = bool(set.intersection(*(m.sections for m in members)))
         shared_registry = bool(set.intersection(*(m.registries for m in members)))
+        use_same_source = same_source_names_ok and not (shared_section or shared_registry)
+        mismatch, basis = _compare_observations(
+            members, physical, independent_grants=checked_grants,
+            same_source_names=use_same_source, equal_access=equal_access,
+        )
         checks[canonical({'source_access': ('verified_per_observation' if checked_grants else
             'same_unit_fingerprint' if equal_access else 'unverified'),
             'access_issues': sorted(set(filter(None, grant_issues))) if not checked_grants and not equal_access else [],
             'identity_evidence': ('physical_projection' if physical else 'shared_identity' if
-                                  shared_section or shared_registry else 'missing_shared_identity'),
+                                  shared_section or shared_registry else
+                                  'same_source_verified_names' if use_same_source else 'missing_shared_identity'),
             'observation_check': mismatch or 'verified',
             'output_visibility': 'preserve_each_support'})] += 1
         if different_axes:
@@ -795,7 +846,7 @@ def _verify(pid, bindings, data, blocked):
             # Count each matched key once. A missing shared proof used to mask
             # every independent observation or access issue on that same key.
             evidence_combinations[shared_section, shared_registry, mismatch or 'observations_agree', equal_access] += 1
-            reason = mismatch if shared_registry or shared_section else 'cross_table_identity_unverified'
+            reason = mismatch if (shared_registry or shared_section or use_same_source) else 'cross_table_identity_unverified'
         if reason is None and not equal_access and not (not physical and checked_grants) and (
                 table_grant is None or (not checked_grants and not all(
                     _grant_covers(m, p, data, table_grant) for m, p in zip(members, bindings, strict=True)))):
@@ -847,7 +898,10 @@ def verify_projection_proposals(policy, inputs, patterns, decisions):
                             table=source['table'], key_columns=source['key_columns'], relation_type=role['relation_type'],
                             end=role['end'], opposite_key_columns=role['opposite_key_columns']))
         bindings.sort(key=lambda b: (b.contributor_id, b.entity_type))
-        report, groups = _verify(pid, bindings, data, _blocked_types(policy))
+        report, groups = _verify(
+            pid, bindings, data, _blocked_types(policy),
+            cross_table_mode=policy.cross_table_alignment_mode,
+        )
         reports.append(report)
         if groups:
             rules.append(VerifiedProjectionRule(pattern_id=pid, bindings=tuple(bindings), observation_digests=sorted(groups),
@@ -897,7 +951,10 @@ def verified_projection_groups(graph, inputs, policy, remaps, stats):
     rejected = defaultdict(Counter)
     proposals = defaultdict(list)
     for rule in policy.verified_projection_rules:
-        report, groups = _verify(rule.pattern_id, rule.bindings, data, _blocked_types(policy))
+        report, groups = _verify(
+            rule.pattern_id, rule.bindings, data, _blocked_types(policy),
+            cross_table_mode=policy.cross_table_alignment_mode,
+        )
         for token in rule.observation_digests:
             originals = groups.get(token)
             if not originals:

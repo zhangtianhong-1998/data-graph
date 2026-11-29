@@ -176,6 +176,8 @@ beforeEach(() => {
               nodes: 20, edges: 14, merge_counts: { input_nodes: 16, output_nodes: 10,
                 source_replay_status: 'ran', source_replay_collapsed_nodes: 0, hierarchy_replay_collapsed_nodes: 4, observed_dictionary_collapsed_nodes: 2 },
               delta_merge_counts: { source_replay_status: 'ran', source_replay_collapsed_nodes: 2, input_edges: 15, output_edges: 14,
+                relation_fusion: { mode: 'coalesce_verified_hierarchy', fused_hierarchy_groups: 3, collapsed_hierarchy_edges: 5,
+                  fused_ordinary_groups: 0, collapsed_ordinary_edges: 0, retired_relation_definitions: 1 },
                 output_directed_endpoint_pairs: 10, output_multi_edge_pairs: 3, output_endpoint_pair_excess: 4, output_self_loop_edges: 1 } },
             merge_2: { node_id: 'merge_2', label: '确定性合并', merge_mode: 'deterministic', status: 'completed', run_id: null },
             reviewed: { node_id: 'reviewed', label: '并行子图融合', merge_mode: 'overlap_review', status: 'completed',
@@ -563,6 +565,7 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     const rows = [...root.querySelectorAll('tr')]
     const current = rows.find(row => row.textContent?.includes('全节点合并抽取'))!
     expect(current.textContent).toContain('补充抽取后合并关系记录 15 → 14 条')
+    expect(current.textContent).toContain('关系融合合并 3 组，减少 5 条冗余平行边，清理 1 个重复关系定义')
     expect(current.textContent).toContain('有向端点对 10 组，其中 3 组有多条关系')
     const review = rows.find(row => row.textContent?.includes('并行子图融合'))?.textContent
     expect(review).toContain('7 种重叠模式，合并节点的模型审查 5 种，选用整类合并 1 种，生效规则 2 条')
@@ -837,6 +840,76 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     expect(unfiltered).not.toHaveProperty('include_endpoint_variants')
     await setValue('#drilldown-relations', 'SETTLED_BY')
     expect(root.querySelector<HTMLInputElement>('#include-endpoint-variants')!.checked).toBe(false)
+  })
+
+  it('在合并节点配置关系融合与跨表共享维度对齐策略并正确保存与重置', async () => {
+    await mountReady()
+    button('并行工作流').click()
+    await vi.waitFor(() => expect(root.querySelector('.wf-canvas')).not.toBeNull())
+
+    const addButtons = [...root.querySelectorAll<HTMLButtonElement>('.palette-item button')]
+    addButtons[0]!.click()
+    await nextTick()
+    addButtons[1]!.click()
+    await nextTick()
+
+    const relSelect = root.querySelector<HTMLSelectElement>('#inspector-merge-relation-fusion-0')!
+    const crossSelect = root.querySelector<HTMLSelectElement>('#inspector-merge-cross-table-0')!
+    expect(relSelect.value).toBe('preserve')
+    expect(crossSelect.value).toBe('strict_contract')
+
+    relSelect.value = 'coalesce_verified_hierarchy'
+    relSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    crossSelect.value = 'same_source_verified_names'
+    crossSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+
+    const mergeCard = root.querySelector('.wf-node-merge')!
+    expect(mergeCard.textContent).toContain('融合层级关系')
+    expect(mergeCard.textContent).toContain('同源跨表对齐')
+
+    button('保存工作流配置').click()
+    await vi.waitFor(() => expect(requests.some(r => r.method === 'PUT' && r.url.endsWith('/config'))).toBe(true))
+    expect(config.workflow?.merge_nodes?.[0]?.merge_policy).toEqual({
+      relation_fusion_mode: 'coalesce_verified_hierarchy',
+      cross_table_alignment_mode: 'same_source_verified_names',
+    })
+
+    // 等待保存后画布重新挂载并解锁，重新选中合并节点验证已持久化值
+    await vi.waitFor(() => expect(button('按表拆分直出').disabled).toBe(false))
+    const reloadedMergeCard = root.querySelector<HTMLElement>('.wf-node-merge')!
+    expect(reloadedMergeCard.textContent).toContain('融合层级关系')
+    expect(reloadedMergeCard.textContent).toContain('同源跨表对齐')
+    reloadedMergeCard.click()
+    await nextTick()
+
+    const relSelectAfter = root.querySelector<HTMLSelectElement>('#inspector-merge-relation-fusion-0')!
+    const crossSelectAfter = root.querySelector<HTMLSelectElement>('#inspector-merge-cross-table-0')!
+    expect(relSelectAfter.value).toBe('coalesce_verified_hierarchy')
+    expect(crossSelectAfter.value).toBe('same_source_verified_names')
+
+    // 切换为“融合同表已证实层级与同列普通关系”后芯片更新
+    relSelectAfter.value = 'coalesce_verified'
+    relSelectAfter.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    expect(reloadedMergeCard.textContent).toContain('融合已证实关系')
+
+    // 重置回默认选项后应清空空的 merge_policy 对象，保持配置整洁
+    relSelectAfter.value = 'preserve'
+    relSelectAfter.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    crossSelectAfter.value = 'strict_contract'
+    crossSelectAfter.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    expect(reloadedMergeCard.textContent).not.toContain('融合层级关系')
+    expect(reloadedMergeCard.textContent).not.toContain('融合已证实关系')
+    expect(reloadedMergeCard.textContent).not.toContain('同源跨表对齐')
+
+    const putCount = requests.filter(r => r.method === 'PUT').length
+    button('保存工作流配置').click()
+    await vi.waitFor(() => expect(requests.filter(r => r.method === 'PUT').length).toBe(putCount + 1))
+    expect(config.workflow?.merge_nodes?.[0]?.merge_policy).toBeUndefined()
   })
 
 })

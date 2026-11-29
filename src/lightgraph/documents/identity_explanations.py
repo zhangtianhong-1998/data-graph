@@ -78,7 +78,7 @@ def explanation_claims(entity, mapping, table, applicable, cited):
     A model supplies field binding and an exact quote, never a trusted marker.
     Unknown wording remains reviewable; it does not acquire identity authority.
     """
-    from .identity_contract import _concerns_authored_key, _strip_neutral_schema_rows
+    from .identity_contract import _concerns_authored_key, _entry_domain_matches, _strip_neutral_schema_rows
 
     address = (mapping.source_id, mapping.schema_name, mapping.table)
     all_sections = {ref: section for group in applicable for ref, section in group.items()}
@@ -125,7 +125,7 @@ def explanation_claims(entity, mapping, table, applicable, cited):
                     if (binding['table'] == f'{address[0]}:{address[1]}.{address[2]}'
                             and set(binding['key_columns']).intersection(mapping.key_columns)
                             and (binding.get('incomplete') or binding.get('scope') != 'shared'
-                                 or binding.get('domain') != entity.identity_domain
+                                 or not _entry_domain_matches(binding, entity.identity_domain)
                                  or binding['key_columns'] != mapping.key_columns)):
                         reason = 'identity_material_conflict'
                         break

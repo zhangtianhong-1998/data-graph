@@ -381,6 +381,8 @@ class MergePolicyConfig(StrictModel):
             data.pop('reviewed_key_pairs', None)  # Historical checkpoint policy digests.
         if self.relation_fusion_mode == 'preserve':
             data.pop('relation_fusion_mode', None)  # Preserve historical checkpoint policy digests.
+        if self.cross_table_alignment_mode == 'strict_contract':
+            data.pop('cross_table_alignment_mode', None)  # Preserve historical checkpoint policy digests.
         for rule in data.get('reviewed_key_pairs', []):
             for binding in rule['projections']:
                 if 'schema_name' in binding:
@@ -396,6 +398,11 @@ class MergePolicyConfig(StrictModel):
         default='preserve',
         description="Controls whether verified equivalent relations between already-merged endpoints are coalesced "
                     "into one canonical relation while preserving all supports, scopes, and endpoint origins.")
+    cross_table_alignment_mode: Literal['strict_contract', 'same_source_verified_names'] = Field(
+        default='strict_contract',
+        description="Controls whether model-proposed cross-table alignments require a shared document/registry "
+                    "contract ('strict_contract') or may also verify high-precision verbatim code+name agreement "
+                    "across tables of the same source_id ('same_source_verified_names').")
     fusion_policy: FusionPolicyConfig | None = Field(default=None,
         description="Explicit versioned fusion rules. Null preserves legacy low-level merge behavior; workflow execution inherits the project policy.")
 

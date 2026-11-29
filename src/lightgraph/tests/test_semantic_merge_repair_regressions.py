@@ -2550,5 +2550,359 @@ def test_validate_graph_draft_emits_hierarchy_relation_split_advice_and_policy_i
         tools.close()
 
 
+def test_markdown_reference_table_auto_authorizes_cross_table_registry_identity(tmp_path):
+    from lightgraph.construction.checkpoints import commit_checkpoint, load_checkpoint
+    from lightgraph.construction.overlap_patterns import analyze_overlap_patterns
+    from lightgraph.construction.projection_proposals import attach_checkpoint_grant, verify_projection_proposals
+    from lightgraph.construction.snapshot_registry import register_access_context
+    from lightgraph.construction.tools import ConstructionTools
+    from lightgraph.construction.workflow import load_unit_contributor
+    from lightgraph.construction.workspace import dump_yaml
+    from lightgraph.contracts import ColumnSpec, TableSpec
+    from lightgraph.documents.identity_contract import parse_markdown_reference_table_bindings
+    from lightgraph.runtime.config import MergePolicyConfig, RunConfig
+
+    # Direct guard test: empty ref field rows and restricted sections must never emit shared bindings.
+    spec = TableSpec(source_id='db', schema='dm_fin', name='t1', columns=[
+        ColumnSpec(name='repoffice_code'), ColumnSpec(name='focus_country_flag'),
+    ])
+    md_clean = (
+        '## 字段引用关系\n'
+        '| 字段名 | 引用字段来源 | 引用字段 |\n'
+        '|--------|--------------|----------|\n'
+        '| repoffice_code | 政企区域组织 | 代表处编码 |\n'
+        '| focus_country_flag | 标签 |  |\n'
+    )
+    bindings = parse_markdown_reference_table_bindings(md_clean, spec, ['repoffice_code', 'focus_country_flag'])
+    assert len(bindings) == 1
+    assert bindings[0]['key_columns'] == ['repoffice_code']
+    assert bindings[0]['registry'] == {
+        'issuer': 'document_reference_table',
+        'catalog': '政企区域组织',
+        'version': 'declared',
+        'key_roles': ['代表处编码'],
+    }
+    md_restricted = md_clean + '\n注意：本表 repoffice_code 仅在本表唯一，不可跨表共享。\n'
+    assert parse_markdown_reference_table_bindings(md_restricted, spec, ['repoffice_code']) == []
+
+    # End-to-end two-branch test with NO YAML frontmatter at all, bound via _document_table_bindings.
+    def make_branch(owner, table_name, entity_type, domain_text, fact_col):
+        root = tmp_path / owner
+        root.mkdir()
+        csv_file = root / f'{table_name}.csv'
+        csv_file.write_text(
+            f'repoffice_code,repoffice_name,{fact_col}\n'
+            f'R01,华东代表处,F1\n'
+            f'R02,华南代表处,F2\n',
+            encoding='utf-8',
+        )
+        doc_file = root / f'{table_name}.md'
+        doc_file.write_text(
+            f'# {table_name}\n\n'
+            '## 字段列表\n'
+            '| 序号 | 字段名 | 类型 | 说明 |\n'
+            '|------|--------|------|------|\n'
+            '| 1 | repoffice_code | VARCHAR | 代表处编码 |\n\n'
+            '## 字段引用关系\n'
+            '| 字段名 | 引用字段来源 | 引用字段 |\n'
+            '|--------|--------------|----------|\n'
+            '| repoffice_code | 政企区域组织 | 代表处编码 |\n'
+            '| focus_flag | 标签 |  |\n',
+            encoding='utf-8',
+        )
+        cfg = RunConfig(
+            sources=[{
+                'id': 'gauss_db', 'kind': 'csv_file', 'path': str(csv_file),
+                'encoding': 'utf-8', 'delimiter': ',', 'header': True,
+                'null_values': [''], 'type_inference': 'text',
+                'schema_name': 'dm_fin', 'table_name': table_name,
+                'allowed_tables': [f'dm_fin.{table_name}'],
+            }],
+            documents=[str(doc_file)],
+            isolation_domain='ICT2',
+            model={'mode': 'in_environment'},
+        )
+        cfg._document_table_bindings = {str(doc_file.resolve()): f'gauss_db:dm_fin.{table_name}'}
+        tools = ConstructionTools(cfg, root / 'construction')
+        try:
+            doc_id = tools.documents.documents[0].document_id
+            mat = tools.call('read_material', name=f'document:{doc_id}')
+            refs = list(mat['evidence_refs'])
+            while mat.get('next_page') is not None:
+                mat = tools.call('read_material', name=f'document:{doc_id}', page=mat['next_page'])
+                refs.extend(mat['evidence_refs'])
+            bind = {'source_id': 'gauss_db', 'schema': 'dm_fin', 'table': table_name,
+                    'applicability': {'status': 'global'}}
+
+            # First save with identity_scope='unknown' should automatically emit undeclared_scope_with_authored_key hint.
+            draft_unknown = {
+                'draft_id': 'dim',
+                'entities': [
+                    {'type': entity_type, 'key_names': ['repoffice_code'], 'identity_scope': 'unknown',
+                     'mappings': [{**bind, 'key_columns': ['repoffice_code'], 'label_column': 'repoffice_name'}]},
+                    {'type': 'metric_fact', 'key_names': ['fact_id'],
+                     'mappings': [{**bind, 'key_columns': [fact_col], 'label_column': fact_col}]},
+                ],
+                'relations': [{
+                    'type': 'fact_by_repoffice', 'source_type': entity_type, 'target_type': 'metric_fact',
+                    'hierarchy_orientation': 'none',
+                    'mappings': [{**bind, 'source_key_columns': ['repoffice_code'], 'target_key_columns': [fact_col]}],
+                }],
+            }
+            hint_res = tools.call('save_graph_draft', yaml_text=dump_yaml(draft_unknown))
+            assert hint_res['status'] == 'ok'
+            assert any(h['reason'] == 'undeclared_scope_with_authored_key'
+                       for h in hint_res.get('identity_evidence_hints', {}).get('fields', []))
+
+            # Now declare global scope & cite the markdown section; different domain spellings ('政企区域组织' vs '政企区域组织-代表处编码') both verify!
+            draft_global = deepcopy(draft_unknown)
+            draft_global['entities'][0].update(
+                identity_scope='global',
+                identity_domain=domain_text,
+                identity_evidence_refs=sorted(set(refs)),
+            )
+            saved = tools.call('save_graph_draft', yaml_text=dump_yaml(draft_global))
+            assert saved['status'] == 'ok', saved
+            assert saved['identity_evidence_state']['material_status_counts'].get('verified_shared_key') == 1
+            val = tools.call('validate_graph_draft', draft_id='dim')
+            assert val['passed'], val
+            assert tools.call('publish_graph_draft', draft_id='dim')['status'] == 'ok'
+        finally:
+            tools.close()
+        contrib = load_unit_contributor(root, owner)
+        rpid = register_access_context(root / 'construction', cfg)
+        rec = commit_checkpoint(root, 'run_' + 'e' * 24, owner, contrib, input_digest=owner,
+                                graph_kind='node_delta', result_policy_id=rpid)
+        loaded = load_checkpoint(root, rec)
+        loaded['source_namespace'] = 'ICT2'
+        return attach_checkpoint_grant(loaded, root, rec)
+
+    b1 = make_branch('extract_1', 'income_adv_f', 'repoffice', '政企区域组织', 'rev_id')
+    b2 = make_branch('extract_2', 'order_adv_f', 'repoffice_member', '政企区域组织-代表处编码', 'ord_id')
+    assert b1['graph']['access_fingerprint'] != b2['graph']['access_fingerprint']
+
+    analysis = analyze_overlap_patterns([b1, b2])
+    card = next(p for p in analysis.patterns if p['kind'] == 'entity'
+                and p['basis'] == 'same_logical_keys_across_sources'
+                and {m['type'] for m in p['members']} == {'repoffice', 'repoffice_member'})
+    assert card['binding_comparisons']['rows'][0]['versioned_directory'] == 'matches'
+    alignment = [
+        {'member_index': i, 'source_index': m['source_indexes'][0],
+         'role_index': next(j for j, r in enumerate(m['roles']) if r['end'] == 'source')}
+        for i, m in enumerate(card['members'])
+    ]
+    # Strict default policy verifies and collapses cleanly via shared_versioned_registry!
+    policy, (report,) = verify_projection_proposals(
+        MergePolicyConfig(), [b1, b2], [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}],
+    )
+    assert report['verified_groups'] == 2, report
+    assert report['verified_groups_by_basis'] == {'shared_versioned_registry': 2}
+    merged = merge_construction_graphs([b1, b2], merge_policy=policy)
+    assert merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 2
+    repoffice_nodes = [n for n in merged['nodes'] if n['identity'].get('repoffice_code') in {'R01', 'R02'}]
+    assert len(repoffice_nodes) == 2
+    assert all({s['contributor_id'] for s in n['supports']} == {'extract_1', 'extract_2'} for n in repoffice_nodes)
+
+
+def test_multi_binding_cross_table_alias_candidates_and_same_source_verified_names():
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.construction.overlap_patterns import analyze_overlap_patterns
+    from lightgraph.construction.projection_proposals import verify_projection_proposals
+    from lightgraph.construction.workflow import effective_merge_policy
+    from lightgraph.contracts import ColumnSpec, TableSpec
+    from lightgraph.runtime.config import FusionPolicyConfig, MergePolicyConfig, RunConfig, WorkflowConfig, WorkflowMergeNodeConfig
+
+    # Policy serialization & inheritance checks.
+    default_policy = MergePolicyConfig()
+    assert 'cross_table_alignment_mode' not in default_policy.model_dump(mode='json')
+    cfg = RunConfig(
+        sources=[],
+        workflow=WorkflowConfig(
+            enabled=True,
+            merge_policy=MergePolicyConfig(cross_table_alignment_mode='same_source_verified_names'),
+            merge_nodes=[
+                WorkflowMergeNodeConfig(node_id='m_inherit', merge_policy=MergePolicyConfig(shared_entity_types=['X'])),
+                WorkflowMergeNodeConfig(node_id='m_override', merge_policy=MergePolicyConfig(cross_table_alignment_mode='strict_contract')),
+            ],
+        ),
+    )
+    assert effective_merge_policy(cfg).cross_table_alignment_mode == 'same_source_verified_names'
+    assert effective_merge_policy(cfg, cfg.workflow.merge_nodes[0]).cross_table_alignment_mode == 'same_source_verified_names'
+    assert effective_merge_policy(cfg, cfg.workflow.merge_nodes[1]).cross_table_alignment_mode == 'strict_contract'
+
+    # Reproduce exact run_9021f8f2 prod_list vs lv4_prod_list_member shape:
+    # - extract_1 maps L3 + L4 across TWO Gauss tables into 1 unified entity `prod_list` (key_names=['prod_list_code']),
+    #   with 1 conflicting-label code (P_CONFLICT) and 9 clean codes (P01..P09).
+    # - extract_2 maps L4 from a 3rd Gauss table into `lv4_prod_list_member` (key_names=['lv4_prod_list_code'], global).
+    t_inc = TableSpec(source_id='gauss_db', schema='dm_fin', name='income_adv', columns=[
+        ColumnSpec(name='lv3_code'), ColumnSpec(name='lv3_name'),
+        ColumnSpec(name='lv4_code'), ColumnSpec(name='lv4_name'),
+        ColumnSpec(name='metric_code'),
+    ])
+    t_ebg = TableSpec(source_id='gauss_db', schema='dm_fin', name='ebg_income_adv', columns=[
+        ColumnSpec(name='lv4_code'), ColumnSpec(name='lv4_name'), ColumnSpec(name='metric_code'),
+    ])
+    t_ord = TableSpec(source_id='gauss_db', schema='dm_fin', name='order_adv', columns=[
+        ColumnSpec(name='lv4_code'), ColumnSpec(name='lv4_name'), ColumnSpec(name='metric_code'),
+    ])
+    clean_items = [(f'P0{i}', f'昇腾产品{i}') for i in range(1, 10)]
+    inc_rows = [('L3_1', '计算产品线', code, name, 'revenue') for code, name in clean_items] + [
+        ('L3_1', '计算产品线', 'P_CONFLICT', '旧架构产品', 'revenue'),
+    ]
+    ebg_rows = [(code, name, 'revenue') for code, name in clean_items[:5]] + [
+        ('P_CONFLICT', '新架构产品', 'revenue'),  # creates conflicting_labels inside extract_1
+    ]
+    ord_rows = [(code, name, 'order') for code, name in clean_items] + [
+        ('P_CONFLICT', '新架构产品', 'order'),
+    ]
+
+    def run_unit(owner, draft, tables, data_map):
+        with MemorySource(tables, data_map) as src:
+            res = execute_draft(draft, [src], tables, label_conflict_policy='retain_variants')
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft['draft_id'], draft_revision=1, access_fingerprint='same_fp')
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': graph, 'evidence_records': {}}
+
+    b_inc = {'source_id': 'gauss_db', 'schema': 'dm_fin', 'table': 'income_adv', 'applicability': {'status': 'global'}}
+    b_ebg = {'source_id': 'gauss_db', 'schema': 'dm_fin', 'table': 'ebg_income_adv', 'applicability': {'status': 'global'}}
+    b_ord = {'source_id': 'gauss_db', 'schema': 'dm_fin', 'table': 'order_adv', 'applicability': {'status': 'global'}}
+
+    e1_draft = {
+        'draft_id': 'e1_prod',
+        'entities': [
+            {
+                'type': 'prod_list', 'key_names': ['prod_list_code'], 'identity_scope': 'unknown',
+                'mappings': [
+                    {**b_inc, 'key_columns': ['lv3_code'], 'label_column': 'lv3_name'},
+                    {**b_inc, 'key_columns': ['lv4_code'], 'label_column': 'lv4_name'},
+                    {**b_ebg, 'key_columns': ['lv4_code'], 'label_column': 'lv4_name'},
+                ],
+            },
+            {
+                'type': 'metric', 'key_names': ['metric_code'],
+                'mappings': [
+                    {**b_inc, 'key_columns': ['metric_code'], 'label_column': 'metric_code'},
+                    {**b_ebg, 'key_columns': ['metric_code'], 'label_column': 'metric_code'},
+                ],
+            },
+        ],
+        'relations': [{
+            'type': 'income_by_prod', 'source_type': 'prod_list', 'target_type': 'metric', 'hierarchy_orientation': 'none',
+            'mappings': [
+                {**b_inc, 'source_key_columns': ['lv4_code'], 'target_key_columns': ['metric_code']},
+                {**b_ebg, 'source_key_columns': ['lv4_code'], 'target_key_columns': ['metric_code']},
+            ],
+        }],
+    }
+    e2_draft = {
+        'draft_id': 'e2_prod',
+        'entities': [
+            {
+                'type': 'lv4_prod_list_member', 'key_names': ['lv4_prod_list_code'],
+                'identity_scope': 'global', 'identity_domain': '销售目录-L4编码',
+                'identity_evidence_refs': ['e1'],
+                'mappings': [{**b_ord, 'key_columns': ['lv4_code'], 'label_column': 'lv4_name'}],
+            },
+            {
+                'type': 'metric', 'key_names': ['metric_code'],
+                'mappings': [{**b_ord, 'key_columns': ['metric_code'], 'label_column': 'metric_code'}],
+            },
+        ],
+        'relations': [{
+            'type': 'order_by_prod', 'source_type': 'lv4_prod_list_member', 'target_type': 'metric', 'hierarchy_orientation': 'none',
+            'mappings': [{**b_ord, 'source_key_columns': ['lv4_code'], 'target_key_columns': ['metric_code']}],
+        }],
+    }
+    u1 = run_unit('extract_1', e1_draft, [t_inc, t_ebg],
+                  {t_inc.qualified_name: inc_rows, t_ebg.qualified_name: ebg_rows})
+    u2 = run_unit('extract_2', e2_draft, [t_ord], {t_ord.qualified_name: ord_rows})
+
+    # 1) Multi-binding family with minor conflicting_labels MUST now produce a cross-table card with binding_comparisons!
+    analysis = analyze_overlap_patterns([u1, u2])
+    card = next(
+        (p for p in analysis.patterns
+         if p['kind'] == 'entity' and p['basis'] == 'same_typed_keys_and_names_across_sources'
+         and {m['type'] for m in p['members']} == {'prod_list', 'lv4_prod_list_member'}),
+        None,
+    )
+    assert card is not None, [p['basis'] for p in analysis.patterns]
+    assert card['overlapping_keys'] == 9
+    assert 'binding_comparisons' in card and any(r['overlapping_keys'] == 10 for r in card['binding_comparisons']['rows'])
+
+    # Select the overlapping (income_adv.lv4_code <-> order_adv.lv4_code) binding pair.
+    m0, m1 = card['members']
+    inc_src = next(i for i in m0['source_indexes'] if card['sources'][i]['table'] == 'income_adv'
+                   and card['sources'][i]['key_columns'] == ['lv4_code'])
+    ord_src = m1['source_indexes'][0]
+    alignment = [
+        {'member_index': 0, 'source_index': inc_src,
+         'role_index': next(j for j, r in enumerate(m0['roles']) if inc_src in r['source_indexes'])},
+        {'member_index': 1, 'source_index': ord_src,
+         'role_index': next(j for j, r in enumerate(m1['roles']) if ord_src in r['source_indexes'])},
+    ]
+    decision = {'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}
+
+    # 2) Default strict_contract rejects cross-table alignment without document proof.
+    strict_pol, (strict_rep,) = verify_projection_proposals(MergePolicyConfig(), [u1, u2], [card], [decision])
+    assert strict_rep['verified_groups'] == 0
+    assert strict_rep['reason'] == 'cross_table_identity_unverified'
+    assert not strict_pol.verified_projection_rules
+
+    # 3) same_source_verified_names verifies the 9 clean code+name pairs while keeping P_CONFLICT separate!
+    ss_base = MergePolicyConfig(
+        cross_table_alignment_mode='same_source_verified_names',
+        fusion_policy=FusionPolicyConfig(),
+    )
+    ss_pol, (ss_rep,) = verify_projection_proposals(ss_base, [u1, u2], [card], [decision])
+    assert ss_rep['verified_groups'] == 9, ss_rep
+    assert ss_rep['verified_groups_by_basis'] == {'same_source_verified_key_names': 9}
+    assert ss_rep['rejected_keys_by_reason'] == {'missing_or_conflicting_names': 1}
+
+    merged = merge_construction_graphs([u1, u2], merge_policy=ss_pol)
+    assert merged == merge_construction_graphs([u2, u1], merge_policy=ss_pol)
+    assert merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 9
+    conflict_nodes = [n for n in merged['nodes'] if 'P_CONFLICT' in n['identity'].values()]
+    assert len(conflict_nodes) == 2
+
+    # 4) Negative guards:
+    # (a) Different source_id must NEVER verify under same_source_verified_names.
+    u2_other_src = deepcopy(u2)
+    for item in (*u2_other_src['graph']['nodes'], *u2_other_src['graph']['edges']):
+        for s in item['supports']:
+            s['provenance']['source']['source_id'] = 'other_db'
+    card_other = deepcopy(card)
+    card_other['sources'][ord_src]['source_id'] = 'other_db'
+    _, (other_rep,) = verify_projection_proposals(ss_base, [u1, u2_other_src], [card_other], [decision])
+    assert other_rep['verified_groups'] == 0 and other_rep['reason'] == 'cross_table_identity_unverified'
+
+    # (b) Low name agreement (< 85%, e.g. accidental ID collision) must NEVER verify.
+    u2_noisy = deepcopy(u2)
+    for node in u2_noisy['graph']['nodes']:
+        code = node['identity'].get('lv4_prod_list_code', '')
+        if code in {'P01', 'P02', 'P03'}:
+            node['label'] = node['supports'][0]['label'] = f'完全不同的名称_{code}'
+    _, (noisy_rep,) = verify_projection_proposals(ss_base, [u1, u2_noisy], [card], [decision])
+    assert noisy_rep['verified_groups'] == 0 and noisy_rep['reason'] == 'cross_table_identity_unverified'
+
+    # (c) Conflicting non-empty identity domains must NEVER verify.
+    u1_conflict_domain = deepcopy(u1)
+    u1_conflict_domain['graph']['definitions']['entities'][0].update(
+        identity_scope='global', identity_domain='另一套独立编码域',
+    )
+    for node in u1_conflict_domain['graph']['nodes']:
+        if node['type'] == 'prod_list':
+            node['identity_domain'] = '另一套独立编码域'
+    _, (dom_rep,) = verify_projection_proposals(ss_base, [u1_conflict_domain, u2], [card], [decision])
+    assert dom_rep['verified_groups'] == 0 and dom_rep['reason'] == 'incompatible_identity_contract'
+
+    # (d) Different access_fingerprint without frozen per-observation grants must NEVER verify.
+    u2_diff_fp = deepcopy(u2)
+    u2_diff_fp['graph']['access_fingerprint'] = 'different_fp'
+    _, (fp_rep,) = verify_projection_proposals(ss_base, [u1, u2_diff_fp], [card], [decision])
+    assert fp_rep['verified_groups'] == 0 and fp_rep['reason'] == 'unverified_access_fingerprint'
+
+
 
 

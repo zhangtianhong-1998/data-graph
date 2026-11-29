@@ -9,7 +9,7 @@ import yaml
 from pydantic import Field, PrivateAttr
 from lightgraph.contracts import StrictModel, SourceRef, TableSpec, digest
 from lightgraph.errors import LightGraphError
-from .identity_contract import DocumentIdentityContract
+from .identity_contract import DocumentIdentityContract, parse_markdown_reference_table_bindings
 
 Purpose = Literal['data_description','analysis_knowledge','mixed','unresolved']
 class DocumentScope(StrictModel):
@@ -117,7 +117,7 @@ def load_document(path: str | Path, *, text: str | None = None, max_bytes: int =
     if purpose not in ('data_description','analysis_knowledge','mixed','unresolved'):
         raise LightGraphError('invalid_document_purpose')
     if purpose == 'unresolved':
-        data_hit = bool(re.search(r'字段说明|数据字典|表结构|编码规则|schema|data dictionary',text,re.I))
+        data_hit = bool(re.search(r'字段说明|字段列表|字段引用关系|数据字典|表结构|编码规则|标准域|schema|data dictionary',text,re.I))
         analysis_hit = bool(re.search(r'分析方法|分析思路|建议|归因|analysis method|recommend',text,re.I))
         purpose = 'mixed' if data_hit and analysis_hit else 'data_description' if data_hit else 'analysis_knowledge' if analysis_hit else 'unresolved'
     document_id = str(meta.get('document_id',meta.get('id','doc_'+digest(str(path.resolve()))[:20])))
@@ -332,6 +332,13 @@ class DocumentCorpus:
                             else:
                                 binding['incomplete'] = True
                             identity_bindings.append(binding)
+                elif purpose in ('data_description', 'mixed') and (scope.tables or scope.source_ids or len(selected) == 1):
+                    for table in selected:
+                        visible = [c for c in getattr(table, 'column_names', ())
+                                   if self._scope_applies(scope, table, [c])]
+                        identity_bindings.extend(
+                            parse_markdown_reference_table_bindings(section.text, table, visible)
+                        )
                 result.append({**({'identity_bindings': identity_bindings} if identity_bindings else {}),
                     'doc_id':doc.document_id,'revision':doc.revision,'section_id':section.section_id,
                     'heading':section.heading,'locator':section.locator,'text':section.text,

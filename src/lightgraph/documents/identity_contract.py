@@ -109,6 +109,128 @@ _SCHEMA_TABLE_HEADER = re.compile(
     re.I,
 )
 
+_REF_TABLE_COL_HEADER = re.compile(
+    r'^(?:字段名?|列名?|物理列|物理字段|本表字段|column|field|column_name|field_name)$',
+    re.I,
+)
+_REF_TABLE_SOURCE_HEADER = re.compile(
+    r'^(?:引用字段来源|引用来源|标准域|数据标准|标准来源|引用标准|引用表|来源域|主数据域|维度域|码表来源|'
+    r'standard_domain|reference_source|reference_domain|source_domain|master_domain|code_table)$',
+    re.I,
+)
+_REF_TABLE_FIELD_HEADER = re.compile(
+    r'^(?:引用字段|标准字段|标准属性|引用列|标准列名|引用键|'
+    r'reference_field|standard_field|reference_column|key_role|standard_attribute)$',
+    re.I,
+)
+
+
+def _split_markdown_row(line):
+    return [cell.strip().strip('`').strip() for cell in line.strip().strip('|').split('|')]
+
+
+def _is_markdown_separator(cells):
+    return bool(cells) and all(re.fullmatch(r':?-{2,}:?', cell) or not cell for cell in cells)
+
+
+def parse_markdown_reference_table_bindings(text, table, visible_columns):
+    """Derive standard-domain registry bindings from generic Markdown column-reference tables.
+
+    Recognizes enterprise data-dictionary tables such as:
+      | 字段名 | 引用字段来源 | 引用字段 |
+    Never authorizes bindings if non-table prose in the same section contains an identity restriction.
+    """
+    lines = text.splitlines()
+    visible = set(visible_columns)
+    if not visible:
+        return []
+    non_table_lines = []
+    table_ranges = []
+    idx = 0
+    while idx < len(lines):
+        if '|' in lines[idx] and idx + 1 < len(lines) and '|' in lines[idx + 1]:
+            header = _split_markdown_row(lines[idx])
+            sep = _split_markdown_row(lines[idx + 1])
+            if len(header) >= 3 and _is_markdown_separator(sep):
+                col_idx = next((i for i, h in enumerate(header) if _REF_TABLE_COL_HEADER.fullmatch(h)), None)
+                src_idx = next((i for i, h in enumerate(header) if _REF_TABLE_SOURCE_HEADER.fullmatch(h)), None)
+                fld_idx = next((i for i, h in enumerate(header) if _REF_TABLE_FIELD_HEADER.fullmatch(h)), None)
+                end = idx + 2
+                while end < len(lines) and '|' in lines[end]:
+                    end += 1
+                if col_idx is not None and src_idx is not None and fld_idx is not None and len({col_idx, src_idx, fld_idx}) == 3:
+                    table_ranges.append((idx + 2, end, col_idx, src_idx, fld_idx))
+                    idx = end
+                    continue
+        non_table_lines.append(lines[idx])
+        idx += 1
+    if not table_ranges:
+        return []
+    prose = _strip_neutral_schema_rows('\n'.join(non_table_lines), table)
+    if _PROSE_RESTRICTION.search(prose):
+        return []
+    by_col = {}
+    ambiguous = set()
+    for start, end, col_idx, src_idx, fld_idx in table_ranges:
+        for line in lines[start:end]:
+            cells = _split_markdown_row(line)
+            if len(cells) <= max(col_idx, src_idx, fld_idx):
+                continue
+            col, ref_source, ref_field = cells[col_idx], cells[src_idx], cells[fld_idx]
+            if not col or not ref_source or not ref_field or col not in visible:
+                continue
+            if _PROSE_RESTRICTION.search(line):
+                ambiguous.add(col)
+                continue
+            pair = (ref_source, ref_field)
+            previous = by_col.setdefault(col, pair)
+            if previous != pair:
+                ambiguous.add(col)
+    address = f'{table.source_id}:{table.schema_name}.{table.name}'
+    bindings = []
+    for col in sorted(by_col):
+        if col in ambiguous:
+            continue
+        ref_source, ref_field = by_col[col]
+        bindings.append({
+            'table': address,
+            'key_columns': [col],
+            'domain': f'{ref_source}-{ref_field}',
+            'scope': 'shared',
+            'derived_from': 'markdown_reference_table',
+            'registry': {
+                'issuer': 'document_reference_table',
+                'catalog': ref_source,
+                'version': 'declared',
+                'key_roles': [ref_field],
+            },
+        })
+    return bindings
+
+
+def _entry_domain_matches(entry, domain):
+    if entry.get('domain') == domain:
+        return True
+    if entry.get('derived_from') != 'markdown_reference_table':
+        return False
+    registry = entry.get('registry') or {}
+    catalog = registry.get('catalog') or ''
+    roles = registry.get('key_roles') or ()
+    role = roles[0] if len(roles) == 1 else ''
+    if not catalog or not role:
+        return False
+    accepted = {
+        catalog,
+        role,
+        f'{catalog}-{role}',
+        f'{catalog}/{role}',
+        f'{catalog}:{role}',
+        f'{catalog}_{role}',
+        f'{catalog}.{role}',
+        f'{catalog}·{role}',
+    }
+    return domain in accepted
+
 
 def _strip_neutral_schema_rows(text, table):
     """Ignore neutral Markdown schema/dictionary rows (including Chinese comments), while keeping any restriction."""
@@ -123,16 +245,15 @@ def _strip_neutral_schema_rows(text, table):
             if len(cells) > 1:
                 if all(re.fullmatch(r':?-{2,}:?', c) or not c for c in cells):
                     continue
-                if all(_SCHEMA_TABLE_HEADER.match(c) or not c for c in cells):
-                    continue
-                if (fields.intersection(folded) and types.intersection(folded)
-                        and all(v in fields or v in types or v.isdecimal() for v in folded)):
+                if all(_SCHEMA_TABLE_HEADER.match(c) or _REF_TABLE_COL_HEADER.match(c)
+                       or _REF_TABLE_SOURCE_HEADER.match(c) or _REF_TABLE_FIELD_HEADER.match(c) or not c for c in cells):
                     continue
                 if (fields.intersection(folded)
+                        and not _PROSE_RESTRICTION.search(line)
                         and (types.intersection(folded)
                              or any(re.fullmatch(r'(?:var)?char(?:\(\d+\))?|text|int(?:eger|4|8)?|bigint|smallint|numeric(?:\([\d,]+\))?|decimal(?:\([\d,]+\))?|float\d?|double|bool(?:ean)?|date|timestamp.*|string|number', v)
-                                    for v in folded))
-                        and not _PROSE_RESTRICTION.search(line)):
+                                    for v in folded)
+                             or len(cells) == 3)):
                     continue
         lines.append(line)
     return '\n'.join(lines)
@@ -199,7 +320,7 @@ def shared_key_claim_refs(domain, names, columns, table, applicable, cited):
             declared_sections.add(ref)
             # A declaration for (code, edition) does not license code alone.
             # In either direction the difference in grain requires a decision.
-            if declared != target or entry['scope'] != 'shared' or entry['domain'] != domain:
+            if declared != target or entry['scope'] != 'shared' or not _entry_domain_matches(entry, domain):
                 return set()
             registry = entry.get('registry')
             if registry:

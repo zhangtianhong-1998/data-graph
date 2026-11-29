@@ -98,7 +98,7 @@ def _workflow_table(output, rid, stamp):
     counts = ('input_nodes', 'output_nodes', 'input_edges', 'output_edges', 'output_directed_endpoint_pairs',
               'output_multi_edge_pairs', 'output_endpoint_pair_excess', 'output_self_loop_edges',
               'source_replay_status', 'source_replay_collapsed_nodes',
-              'hierarchy_replay_collapsed_nodes', 'observed_dictionary_collapsed_nodes')
+              'hierarchy_replay_collapsed_nodes', 'observed_dictionary_collapsed_nodes', 'relation_fusion')
     for bucket in ('units', 'merge_nodes'):
         if bucket in state:
             table[bucket] = {}

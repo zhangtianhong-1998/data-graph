@@ -2,10 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import WorkflowNodeInputs from './WorkflowNodeInputs.vue'
 import type {
+  CrossTableAlignmentMode,
   InheritedGraphRef,
+  MergePolicyConfig,
   Metadata,
   Project,
   ProjectFile,
+  RelationFusionMode,
   SourceConfig,
   WorkflowConfig,
   WorkflowEdgeConfig,
@@ -676,6 +679,47 @@ function updateMergeNodeField<K extends keyof WorkflowMergeNodeConfig>(
   commit(next)
 }
 
+function effectiveRelationFusionMode(mnode: WorkflowMergeNodeConfig): RelationFusionMode {
+  return mnode.merge_policy?.relation_fusion_mode || current.value.merge_policy?.relation_fusion_mode || 'preserve'
+}
+
+function effectiveCrossTableAlignmentMode(mnode: WorkflowMergeNodeConfig): CrossTableAlignmentMode {
+  return mnode.merge_policy?.cross_table_alignment_mode || current.value.merge_policy?.cross_table_alignment_mode || 'strict_contract'
+}
+
+function relationFusionChip(mode: RelationFusionMode): string {
+  if (mode === 'coalesce_verified_hierarchy') return '融合层级关系'
+  if (mode === 'coalesce_verified') return '融合已证实关系'
+  return ''
+}
+
+function updateMergeNodePolicyField<K extends 'relation_fusion_mode' | 'cross_table_alignment_mode'>(
+  index: number,
+  key: K,
+  val: NonNullable<MergePolicyConfig[K]>,
+) {
+  const next = normalizeWorkflow(current.value)
+  const node = next.merge_nodes?.[index]
+  if (!node) return
+  const defaults = {
+    relation_fusion_mode: 'preserve',
+    cross_table_alignment_mode: 'strict_contract',
+  } as const
+  const workflowInherited = next.merge_policy?.[key]
+  const policy: MergePolicyConfig = node.merge_policy ? { ...node.merge_policy } : {}
+  if (val === defaults[key] && (!workflowInherited || workflowInherited === defaults[key])) {
+    delete policy[key]
+  } else {
+    policy[key] = val
+  }
+  if (Object.keys(policy).length === 0) {
+    delete node.merge_policy
+  } else {
+    node.merge_policy = policy
+  }
+  commit(next)
+}
+
 function updateWorkers(raw: string) {
   const parsed = Number(raw)
   const next = normalizeWorkflow(current.value)
@@ -924,6 +968,8 @@ const topologySummary = computed(() => {
                 </div>
                 <div class="wf-node-body">
                   <span class="wf-chip">{{ mnode.merge_mode === 'merge_and_extract' ? '补充跨分支关系' : mnode.merge_mode === 'overlap_review' ? '审查分支间的重叠模式' : '按已有规则合并' }}</span>
+                  <span v-if="relationFusionChip(effectiveRelationFusionMode(mnode))" class="wf-chip">{{ relationFusionChip(effectiveRelationFusionMode(mnode)) }}</span>
+                  <span v-if="effectiveCrossTableAlignmentMode(mnode) === 'same_source_verified_names'" class="wf-chip">同源跨表对齐</span>
                 </div>
                 <button
                   type="button"
@@ -1053,6 +1099,35 @@ const topologySummary = computed(() => {
                 <option value="deterministic">按已有规则合并</option>
                 <option value="merge_and_extract">合并后用模型补充跨分支关系</option>
               </select>
+            </div>
+
+            <div class="field">
+              <label :for="`inspector-merge-relation-fusion-${selectedMergeIndex}`">关系融合策略</label>
+              <select
+                :id="`inspector-merge-relation-fusion-${selectedMergeIndex}`"
+                :value="effectiveRelationFusionMode(current.merge_nodes[selectedMergeIndex]!)"
+                :disabled="locked"
+                @change="updateMergeNodePolicyField(selectedMergeIndex, 'relation_fusion_mode', ($event.target as HTMLSelectElement).value as RelationFusionMode)"
+              >
+                <option value="preserve">保留全部原始关系（默认）</option>
+                <option value="coalesce_verified_hierarchy">融合同表已证实层级关系（推荐）</option>
+                <option value="coalesce_verified">融合同表已证实层级与同列普通关系</option>
+              </select>
+              <p class="field-hint">节点对齐后，将同表同语义的平行关系边无损合为一条，保留全部来源支持、权限与血缘。</p>
+            </div>
+
+            <div class="field">
+              <label :for="`inspector-merge-cross-table-${selectedMergeIndex}`">跨表共享维度对齐策略</label>
+              <select
+                :id="`inspector-merge-cross-table-${selectedMergeIndex}`"
+                :value="effectiveCrossTableAlignmentMode(current.merge_nodes[selectedMergeIndex]!)"
+                :disabled="locked"
+                @change="updateMergeNodePolicyField(selectedMergeIndex, 'cross_table_alignment_mode', ($event.target as HTMLSelectElement).value as CrossTableAlignmentMode)"
+              >
+                <option value="strict_contract">仅按文档契约 / 标准域引用对齐（默认）</option>
+                <option value="same_source_verified_names">同源库高置信度编码+名称一致时允许对齐</option>
+              </select>
+              <p class="field-hint">在审查重叠模式中，对同数据源内编码-名称一致率 ≥ 85% 的共享维度允许合并精确同名键，自动隔离同码异名冲突键。</p>
             </div>
 
             <template v-if="current.merge_nodes[selectedMergeIndex]!.merge_mode === 'merge_and_extract'">
