@@ -271,8 +271,11 @@ def worksheet_edge_boundaries(entries, diagnostics):
 # The mapping language permits arbitrary property names. Restrict positional
 # interpretation to explicit structural labels so a project or version named
 # "L1" remains a project or version even if it occurs only in the first slot.
-_POSITION_NAME = re.compile(r'(?:(?:tree|hierarchy|source|target|parent|child|physical|column|level)_)*'
-                            r'(?:level|depth|position|slot|ordinal|locator|location|level_source|source_column)$', re.I)
+_POSITION_NAME = re.compile(
+    r'(?:(?:tree|hierarchy|source|target|parent|child|physical|column|level|depth|position|slot|node)_)*'
+    r'(?:level|depth|position|slot|ordinal|locator|location|level_source|source_column)$',
+    re.I,
+)
 
 
 def _matches_position(value, columns, positions, prov, column_ordinals):
@@ -297,9 +300,9 @@ def _matches_position(value, columns, positions, prov, column_ordinals):
         # The source column prefix is also present on its paired label and is
         # unique to this slot, e.g. <slot>_id and <slot>_name.
         label = prov.get('label_column') or ''
-        needle = value + '_'
-        if (value and column.startswith(needle) and label.startswith(needle)
-                and not any(k != column and k.startswith(needle) for k in positions)):
+        needle = value.casefold() + '_'
+        if (value and column.casefold().startswith(needle) and label.casefold().startswith(needle)
+                and not any(k != column and k.casefold().startswith(needle) for k in positions)):
             return True
         coordinate = re.fullmatch(r'(?:excel_|sheet_)?(?:col|column)[_ .-]*(\d+)', value, re.I)
         if coordinate and isinstance(column_ordinals, dict):

@@ -1777,3 +1777,88 @@ def test_same_physical_key_pattern_survives_wide_family_over_max_members_binding
     assert len(sheet_patterns[0]['sources']) == 1
     assert sheet_patterns[0]['sources'][0] == sheet_patterns[0]['witness_binding']
 
+
+def test_compound_hierarchy_position_slot_annotations_collapse_in_hierarchy_replay():
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in (
+            'REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME',
+            'REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME',
+            'REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME',
+        )
+    ])
+    rows = [
+        ('L1_01', '财务收入', 'L2_01', '净销售收入', 'L3_01', '产品净收入'),
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_02', '坏账准备'),
+    ]
+    bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+
+    def make_branch(owner, item_type, *, with_slots=False, swap_edge_slots=False, extra_const=None):
+        level_specs = [
+            ('REPORT_ITEM_L1_CODE', 'REPORT_ITEM_L1_NAME', 'L1'),
+            ('REPORT_ITEM_L2_CODE', 'REPORT_ITEM_L2_NAME', 'L2'),
+            ('REPORT_ITEM_L3_CODE', 'REPORT_ITEM_L3_NAME', 'L3'),
+        ]
+        entity_mappings = []
+        for kc, lc, slot in level_specs:
+            consts = {}
+            if with_slots:
+                consts['tree_position_slot'] = slot
+            if extra_const:
+                consts.update(extra_const)
+            entity_mappings.append({
+                **bind, 'key_columns': [kc], 'label_column': lc,
+                **({'constant_properties': consts} if consts else {}),
+            })
+        rel_mappings = []
+        for (src_col, _, src_slot), (dst_col, _, dst_slot) in zip(level_specs, level_specs[1:]):
+            consts = {}
+            if with_slots:
+                consts['parent_position_slot'] = dst_slot if swap_edge_slots else src_slot
+                consts['child_position_slot'] = src_slot if swap_edge_slots else dst_slot
+            rel_mappings.append({
+                **bind, 'source_key_columns': [src_col], 'target_key_columns': [dst_col],
+                **({'constant_properties': consts} if consts else {}),
+            })
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [{
+                'type': item_type, 'key_names': ['report_item_code'],
+                'identity_scope': 'unknown', 'mappings': entity_mappings,
+            }],
+            'relations': [{
+                'type': 'report_item_parent_child', 'source_type': item_type, 'target_type': item_type,
+                'hierarchy_orientation': 'parent_to_child', 'mappings': rel_mappings,
+            }],
+        }
+        with MemorySource([sheet], {sheet.qualified_name: rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet])
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1, access_fingerprint=f'fp_{owner}')
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ICT2', 'graph': graph, 'evidence_records': {}}
+
+    e1 = make_branch('extract_1', 'report_item', with_slots=False)
+    e2 = make_branch('extract_2', 'report_item_member', with_slots=True)
+    merged = merge_construction_graphs([e1, e2])
+    assert merged == merge_construction_graphs([e2, e1])
+    assert len(merged['nodes']) == 5
+    assert merged['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 5
+    diag = merged['fusion_diagnostics']['hierarchy_replay_diagnostics']
+    assert diag['accepted_groups'] == 5 and diag['sets_by_observation_difference'] == {}
+
+    # Negative guard 1: swapped parent_position_slot / child_position_slot on edges must NOT collapse.
+    e2_swapped = make_branch('extract_2', 'report_item_member', with_slots=True, swap_edge_slots=True)
+    merged_swapped = merge_construction_graphs([e1, e2_swapped])
+    assert len(merged_swapped['nodes']) == 10
+    assert merged_swapped['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 0
+
+    # Negative guard 2: non-positional constant property (e.g. edition='L1') must still block collapse.
+    e2_edition = make_branch('extract_2', 'report_item_member', with_slots=True, extra_const={'edition': 'L1'})
+    merged_edition = merge_construction_graphs([e1, e2_edition])
+    assert len(merged_edition['nodes']) == 10
+    assert merged_edition['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 0
+
+
