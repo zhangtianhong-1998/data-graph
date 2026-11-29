@@ -122,10 +122,27 @@ def _member(node, definition, layouts, captions=None, complementary=None):
     names = definition.get('key_names') or []
     identity = node.get('identity') or {}
     types = node.get('identity_types') or {}
-    if (definition.get('identity_scope') != 'global' or definition.get('identity_context_keys')
-            or not definition.get('identity_domain') or node.get('identity_domain') != definition['identity_domain']
-            or (node.get('identity_context') or {}).get('status') != 'global'
-            or (node.get('identity_context') or {}).get('dimensions')
+    scope = definition.get('identity_scope')
+    id_context = node.get('identity_context') or {}
+    if scope == 'global':
+        invalid_contract = (
+            definition.get('identity_context_keys')
+            or not definition.get('identity_domain')
+            or node.get('identity_domain') != definition['identity_domain']
+            or id_context.get('status') != 'global'
+            or id_context.get('dimensions')
+        )
+    elif scope in (None, 'unknown'):
+        invalid_contract = (
+            definition.get('identity_context_keys')
+            or definition.get('identity_domain')
+            or node.get('identity_domain')
+            or id_context.get('status', 'unknown') not in ('global', 'unknown')
+            or id_context.get('dimensions')
+        )
+    else:
+        invalid_contract = True
+    if (invalid_contract
             or node.get('identity_origin', definition.get('identity_origin', 'row')) != 'row'
             or not names or set(names) != set(identity) or set(names) != set(types)
             or any(identity[k] is None or identity[k] == '' for k in names)):
@@ -247,7 +264,8 @@ def _neighborhoods(graph, nodes, members, relations, layouts, captions, stats):
         # Healthy cross-family ordinary associations (e.g. HierarchyMember -> Metric/Report)
         # must not poison valid hierarchy members into incompatible_endpoint_or_role.
         if valid_endpoints and left_family != right_family and (
-                orientation == 'none' or (orientation is None and not (left and right))):
+                orientation == 'none'
+                or (orientation is None and (not (left and right) or left.address != right.address))):
             continue
         same_type = left_type == right_type
         declared_cross_type = (not same_type and left and right and left.unit == right.unit
@@ -478,9 +496,26 @@ def _verified_groups(graph, excluded_types, stats, physical_sets, trace=None, re
     nodes = {n['id']: n for n in graph['nodes']}
     definitions = {d['type']: d for d in graph['definitions']['entities']}
     relations = {r['type']: r for r in graph['definitions']['relations']}
+    hierarchy_types = {
+        rel.get(end)
+        for rel in relations.values()
+        if rel.get('hierarchy_orientation') in ('parent_to_child', 'child_to_parent')
+        for end in ('source_type', 'target_type')
+        if rel.get(end)
+    }
+
+    def _eligible_definition(definition):
+        scope = definition.get('identity_scope')
+        if scope == 'global':
+            return True
+        return (scope in (None, 'unknown')
+                and not definition.get('identity_context_keys')
+                and not definition.get('identity_domain')
+                and definition.get('type') in hierarchy_types)
+
     eligible = [n for n in nodes.values() if n['type'] not in excluded_types and
                 definitions.get(n['type'], {}).get('original_type') not in excluded_types and
-                definitions.get(n['type'], {}).get('identity_scope') == 'global']
+                _eligible_definition(definitions.get(n['type'], {}))]
     stats['global_node_inputs'] = len(eligible)
     if trace is not None:
         trace.record(trace.nodes.keys() - {n['id'] for n in eligible}, 'outside_eligible_global_types')
@@ -495,7 +530,12 @@ def _verified_groups(graph, excluded_types, stats, physical_sets, trace=None, re
     for node in eligible:
         definition = definitions[node['type']]
         refs = definition.get('identity_evidence_refs') or []
-        if not refs or any(catalog.get(ref, {}).get('kind') != 'source_probe' for ref in refs):
+        if definition.get('identity_scope') == 'global':
+            invalid_refs = not refs or any(catalog.get(ref, {}).get('kind') != 'source_probe' for ref in refs)
+        else:
+            invalid_refs = bool(node.get('identity_domain')) or any(
+                catalog.get(ref, {}).get('kind') != 'source_probe' for ref in refs)
+        if invalid_refs:
             rejected_nodes['authoritative_or_unverified_domain'] += 1
             if trace is not None:
                 trace.record({node['id']}, 'authoritative_or_unverified_domain')

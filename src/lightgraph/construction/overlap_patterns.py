@@ -598,7 +598,7 @@ def analyze_indexed_overlap_patterns(contributors, policy=None):
     for (basis, key), members in sorted(buckets.items()):
         if len(members) < 2:
             continue
-        if len(members) > MAX_MEMBERS or any(len(f.by_source) > MAX_MEMBERS for f in members):
+        if len(members) > MAX_MEMBERS or (basis != 'same_physical_key' and any(len(f.by_source) > MAX_MEMBERS for f in members)):
             summary['omitted_patterns'] += 1
             continue
         members = sorted(members, key=lambda f: (f.owner, f.name))
@@ -626,6 +626,8 @@ def analyze_indexed_overlap_patterns(contributors, policy=None):
             projections = [f.by_catalog[key] for f in members]
         for group, overlap, coverage in _overlapping_members(members, projections):
             bindings = sorted({b for f in group for b in f.by_source})
+            if basis == 'same_physical_key' and len(bindings) > MAX_MEMBERS:
+                bindings = [key]
             if basis != 'same_physical_key' and len({b[:3] for b in bindings}) < 2:
                 continue
             reasons = _check_group(group, all_owners, basis, key, overlap, blocked_types, inputs_by_owner)

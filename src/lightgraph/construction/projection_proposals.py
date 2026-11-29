@@ -180,6 +180,7 @@ class _RoleWitnesses(NamedTuple):
     projected: tuple | None
     shared_identity: tuple | None
     worksheet: list | None
+    hierarchy: tuple | None = None
 
 
 def _witnesses(node, binding, index, *, compare_shared_identity=False):
@@ -189,6 +190,8 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
     local_roles = set()
     local_witnesses = set()
     registry_roles, registry_witnesses = set(), set()
+    hierarchy_roles, hierarchy_witnesses = set(), set()
+    selected_hierarchy = True
     sheet_records = []
     node_key = _cells(node, entities[node['type']].get('key_names'))
     known_applicability = True
@@ -231,7 +234,23 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
             if selected:
                 witnessed.add(evidence)
                 local_witnesses.add(local)
-            ordinary = (relation.get('hierarchy_orientation') in (None, 'none')
+            orientation = relation.get('hierarchy_orientation')
+            is_hierarchy = orientation in ('parent_to_child', 'child_to_parent')
+            if selected:
+                selected_hierarchy = selected_hierarchy and is_hierarchy and edge.get('status', 'accepted') == 'accepted'
+            if is_hierarchy:
+                role_dir = 'parent' if (orientation, end) in (('parent_to_child', 'source'), ('child_to_parent', 'target')) else 'child'
+                h_meaning = {k: v for k, v in meaning.items() if k not in ('type', 'original_type', 'hierarchy_orientation', 'description')}
+                h_evidence = digest('hierarchy_role_v1', h_meaning, role_dir, source, own_cols, peer_cols, peer_key,
+                                    *conditions, support.get('source_row_witness'))
+                hierarchy_roles.add(h_evidence)
+                if selected:
+                    hierarchy_witnesses.add(h_evidence)
+            elif not (orientation in (None, 'none') and peer.get('type') != node['type'] and source != _address(binding)[:3]):
+                # Keep same-table or same-family ordinary roles binding; only skip
+                # cross-family ordinary associations on other branch-private tables.
+                hierarchy_roles.add(evidence)
+            ordinary = (orientation in (None, 'none')
                         and not relation.get('acyclic') and not mapped_direction(meaning['type']))
             if selected and sheet_records is not None:
                 if (not ordinary or edge.get('status', 'accepted') != 'accepted'
@@ -259,20 +278,21 @@ def _witnesses(node, binding, index, *, compare_shared_identity=False):
     return _RoleWitnesses((witnessed, all_roles),
                           (local_witnesses, local_roles) if known_applicability else None,
                           (registry_witnesses, registry_roles) if known_applicability and compare_shared_identity else None,
-                          sheet_records if known_applicability else None)
+                          sheet_records if known_applicability else None,
+                          (hierarchy_witnesses, hierarchy_roles) if selected_hierarchy and hierarchy_witnesses else None)
 
 
 def _upstream_context(node, index):
     """Keep the complete observed ancestor graph of a declared hierarchy in the comparison."""
     nodes, _, incident, entities, relations = index
-    pending, seen, physical_facts, semantic_facts, items = [node], set(), set(), set(), []
+    pending, seen, physical_facts, semantic_facts, hierarchy_facts, items = [node], set(), set(), set(), set(), []
     while pending:
         child = pending.pop()
         if child['id'] in seen:
             continue
         seen.add(child['id'])
         if len(seen) > 512:
-            return None, None, []
+            return None, None, None, []
         for end, edge in incident[child['id']]:
             rel = relations.get(edge['type'], {})
             orientation = rel.get('hierarchy_orientation')
@@ -285,24 +305,30 @@ def _upstream_context(node, index):
                 keys = _cells(member, entities.get(member['type'], {}).get('key_names'))
                 names = {s.get('observed_label') or s.get('label') for s in member.get('supports', ())}
                 if not keys or len(names) != 1 or not all(isinstance(n, str) and n.strip() for n in names):
-                    return None, None, []
+                    return None, None, None, []
                 anchors.append((keys, names.pop()))
             rel_family = rel.get('original_type') or edge['type']
             for support in edge.get('supports', ()):
                 p = support.get('provenance') or {}
                 if not source_address(p.get('source')) or not support.get('scope_ref'):
-                    return None, None, []
+                    return None, None, None, []
                 scope = observation_scope(support)
+                src_addr = source_address(p['source'])
+                src_cols, dst_cols = p.get('source_key_columns'), p.get('target_key_columns')
                 physical_facts.add(digest(anchors, orientation, rel_family,
-                                          source_address(p['source']), p.get('source_key_columns'), p.get('target_key_columns'),
+                                          src_addr, src_cols, dst_cols,
                                           scope, p.get('predicate'), p.get('constant_properties'),
                                           support.get('row_context'), support.get('source_row_witness')))
                 semantic_facts.add(digest('semantic_ancestor_v1', anchors, orientation, rel_family, scope))
+                parent_cols, child_cols = (src_cols, dst_cols) if orientation == 'parent_to_child' else (dst_cols, src_cols)
+                hierarchy_facts.add(digest('hierarchy_ancestor_v1', anchors, src_addr, parent_cols, child_cols,
+                                           scope, p.get('predicate'), p.get('constant_properties'),
+                                           support.get('row_context'), support.get('source_row_witness')))
             if not edge.get('supports') or len(physical_facts) > 1024:
-                return None, None, []
+                return None, None, None, []
             items.extend((edge, parent))
             pending.append(parent)
-    return frozenset(physical_facts), frozenset(semantic_facts), items
+    return frozenset(physical_facts), frozenset(semantic_facts), frozenset(hierarchy_facts), items
 
 
 @dataclass
@@ -324,6 +350,7 @@ class _Observation:
     registry_contract: str | None = None
     ancestors: frozenset | None = None
     semantic_ancestors: frozenset | None = None
+    hierarchy_ancestors: frozenset | None = None
     ancestor_items: list = field(default_factory=list)
     identity_boundary: str | None = None
 
@@ -365,7 +392,8 @@ def _conditions(support, *, include_row_witness=True):
 
 def _observation(node, definition, binding, index, own):
     result = _Observation(node)
-    labels = {s.get('observed_label') or s.get('label') for s in own}
+    all_supports = node.get('supports') or []
+    labels = {s.get('observed_label') or s.get('label') for s in all_supports}
     if (len(labels) != 1 or not all(isinstance(name, str) and name.strip() for name in labels)
             or node.get('label_conflict') or set(node.get('label_variants', ())) - labels):
         result.reason = 'missing_or_conflicting_names'
@@ -376,7 +404,7 @@ def _observation(node, definition, binding, index, own):
         result.sections = {token for kind, token in authorities if kind == 'document'}
         result.interpretations = {token for kind, token in authorities if kind == 'interpretation'}
         result.registries = {token for kind, token in authorities if kind in {'registry', 'interpretation'}}
-    if (len(own) != len(node['supports']) or not all(_own_support(s, binding.contributor_id) for s in own)
+    if (not own or not all(_own_support(s, binding.contributor_id) for s in all_supports)
             or not _has_distinct_name_binding(node, definition, binding, own, result.label)):
         result.reason = 'unverified_name_or_other_bindings'
         return result
@@ -384,7 +412,7 @@ def _observation(node, definition, binding, index, own):
     if (len(names) != len(binding.key_columns) or node.get('identity_domain') != definition.get('identity_domain')
             or node.get('identity_origin', 'row') != 'row' or definition.get('identity_origin', 'row') != 'row'
             or (not (result.sections or result.registries)
-                and any(business_context_identity(s)['status'] == 'unknown' for s in own))
+                and any(business_context_identity(s)['status'] == 'unknown' for s in all_supports))
             or not _node_evidence(node, definition)):
         result.reason = 'unverified_applicability'
         return result
@@ -408,7 +436,7 @@ def _observation(node, definition, binding, index, own):
         contract.pop('identity_domain', None)
         contract['identity_context_keys'] = [names.index(key) for key in definition.get('identity_context_keys') or ()]
         result.registry_contract = canonical([contract, node.get('node_role')])
-    physical = _unique_row_projection(node, definition, _address(binding))
+    physical = _unique_row_projection({**node, 'supports': own}, definition, _address(binding))
     if not physical:
         result.reason = 'conflicting_or_unbound_columns'
         return result
@@ -421,7 +449,8 @@ def _observation(node, definition, binding, index, own):
     if not result.roles:
         result.reason = 'unverified_relation_role'
         return result
-    result.ancestors, result.semantic_ancestors, result.ancestor_items = _upstream_context(node, index)
+    result.ancestors, result.semantic_ancestors, result.hierarchy_ancestors, result.ancestor_items = _upstream_context(
+        node, index)
     if result.ancestors is None:
         result.reason = 'unverified_ancestor_context'
     return result
@@ -522,14 +551,23 @@ def _compare_observations(members, physical, *, independent_grants=False):
         basis = ('shared_business_key_explanation' if set.intersection(*(m.interpretations for m in members))
                  else 'shared_versioned_registry')
     role_slot = 0 if physical else 1
+    hierarchy_match = False
     if not separate_observations and any(not m.roles[role_slot] or m.roles[role_slot] != members[0].roles[role_slot] for m in members):
         shared_role = ((registry or set.intersection(*(m.sections for m in members))) and members[0].roles.shared_identity
                        and all(m.roles.shared_identity == members[0].roles.shared_identity for m in members))
         if not shared_role:
-            if not physical or not _same_worksheet_roles(members):
+            if physical and members[0].roles.hierarchy and all(m.roles.hierarchy == members[0].roles.hierarchy for m in members):
+                basis = 'same_physical_hierarchy_projection'
+                hierarchy_match = True
+            elif physical and _same_worksheet_roles(members):
+                basis = 'same_worksheet_identity_cells'
+            else:
                 return 'different_relation_or_neighbor', None
-            basis = 'same_worksheet_identity_cells'
-    expected_ancestors = [m.semantic_ancestors if (not physical and common_identity) else m.ancestors for m in members]
+    expected_ancestors = [
+        m.semantic_ancestors if (not physical and common_identity)
+        else (m.hierarchy_ancestors if hierarchy_match else m.ancestors)
+        for m in members
+    ]
     if any(anc != expected_ancestors[0] for anc in expected_ancestors):
         return 'different_ancestor_context', None
     cells = {}
@@ -619,8 +657,9 @@ def _verify(pid, bindings, data, blocked):
             # every independent observation or access issue on that same key.
             evidence_combinations[shared_section, shared_registry, mismatch or 'observations_agree', equal_access] += 1
             reason = mismatch if shared_registry or shared_section else 'cross_table_identity_unverified'
-        if reason is None and not equal_access and not (not physical and checked_grants) and (table_grant is None or not all(
-                _grant_covers(m, p, data, table_grant) for m, p in zip(members, bindings, strict=True))):
+        if reason is None and not equal_access and not (not physical and checked_grants) and (
+                table_grant is None or (not checked_grants and not all(
+                    _grant_covers(m, p, data, table_grant) for m, p in zip(members, bindings, strict=True)))):
             reason = 'unverified_access_fingerprint'
         if reason:
             counts[reason] += 1

@@ -75,16 +75,35 @@ def _relation_roles(graph):
             edge_predicate = _predicate_terms(
                 prov.get('predicate'), {*prov['source_key_columns'], *prov['target_key_columns']}
             )
-            signature = [source, prov['source_key_columns'], prov['target_key_columns'],
-                         edge_predicate, prov.get('constant_properties'),
-                         prov.get('source_lookup'), prov.get('target_lookup')]
-            for end in ('source', 'target'):
-                entity_type = relation.get(end + '_type')
-                roles[entity_type].add(digest(end, signature))
-                # A draft can attach a new relation to the very same object.
-                # Only this end's binding identifies its role in such a relation.
-                endpoint_roles[entity_type].add(digest(end, source, prov[end + '_key_columns'],
-                                                       prov.get(end + '_lookup')))
+            orientation = relation.get('hierarchy_orientation')
+            if orientation in ('parent_to_child', 'child_to_parent'):
+                if orientation == 'parent_to_child':
+                    parent_cols, child_cols = prov['source_key_columns'], prov['target_key_columns']
+                    parent_lookup, child_lookup = prov.get('source_lookup'), prov.get('target_lookup')
+                    end_roles = (('source', 'parent'), ('target', 'child'))
+                else:
+                    parent_cols, child_cols = prov['target_key_columns'], prov['source_key_columns']
+                    parent_lookup, child_lookup = prov.get('target_lookup'), prov.get('source_lookup')
+                    end_roles = (('source', 'child'), ('target', 'parent'))
+                signature = ['hierarchy_v1', source, parent_cols, child_cols,
+                             edge_predicate, prov.get('constant_properties'),
+                             parent_lookup, child_lookup]
+                for end, canonical_end in end_roles:
+                    entity_type = relation.get(end + '_type')
+                    roles[entity_type].add(digest(canonical_end, signature))
+                    endpoint_roles[entity_type].add(digest(canonical_end, source, prov[end + '_key_columns'],
+                                                           prov.get(end + '_lookup')))
+            else:
+                signature = [source, prov['source_key_columns'], prov['target_key_columns'],
+                             edge_predicate, prov.get('constant_properties'),
+                             prov.get('source_lookup'), prov.get('target_lookup')]
+                for end in ('source', 'target'):
+                    entity_type = relation.get(end + '_type')
+                    roles[entity_type].add(digest(end, signature))
+                    # A draft can attach a new relation to the very same object.
+                    # Only this end's binding identifies its role in such a relation.
+                    endpoint_roles[entity_type].add(digest(end, source, prov[end + '_key_columns'],
+                                                           prov.get(end + '_lookup')))
     return roles, endpoint_roles
 
 

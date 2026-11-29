@@ -1182,3 +1182,485 @@ def test_read_material_draft_and_document_never_double_wrap_and_context_limits_s
         assert '指标编码与财务层级口径说明。' * 1200 in ''.join(doc_text)
     finally:
         tools.close()
+
+
+def test_test2_shared_sheet_hierarchy_collapses_across_different_entity_types_without_shared_contract_doc():
+    from lightgraph.construction.executor import execute_draft
+    from lightgraph.contracts import ColumnSpec, TableSpec
+
+    sheet = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in ('l1_code', 'l1_name', 'l2_code', 'l2_name', 'l3_code', 'l3_name')
+    ])
+    common_rows = [
+        ('L1_01', '财务收入', 'L2_01', '净销售收入', 'L3_01', '产品净收入'),
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_02', '坏账准备'),
+    ]
+    extra_rows = [
+        *common_rows,
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_99', '专项坏账准备'),
+    ]
+    fact_a = TableSpec(source_id='gauss', name='dm_fin_1', columns=[
+        ColumnSpec(name='fact_id'), ColumnSpec(name='fact_name'), ColumnSpec(name='metriccode'),
+    ])
+    fact_b = TableSpec(source_id='gauss', name='dm_fin_2', columns=[
+        ColumnSpec(name='fact_id'), ColumnSpec(name='fact_name'), ColumnSpec(name='metriccode'),
+    ])
+
+    def build_branch(owner, item_type, rel_type, *, inverse, rows, fact_table, fact_type, scoped=False):
+        sheet_bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+        fact_bind = {'source_id': 'gauss', 'table': fact_table.name, 'applicability': {'status': 'global'}}
+        item_def = {
+            'type': item_type,
+            'key_names': ['report_item_code'],
+            'identity_scope': 'scoped' if scoped else 'unknown',
+            **({'identity_context_keys': ['report_item_code']} if scoped else {}),
+            'mappings': [
+                {**sheet_bind, 'key_columns': [kc], 'label_column': lc}
+                for kc, lc in (('l1_code', 'l1_name'), ('l2_code', 'l2_name'), ('l3_code', 'l3_name'))
+            ],
+        }
+        fact_def = {
+            'type': fact_type,
+            'key_names': ['fact_id'],
+            'identity_scope': 'unknown',
+            'mappings': [{**fact_bind, 'key_columns': ['fact_id'], 'label_column': 'fact_name'}],
+        }
+        pairs = [('l1_code', 'l2_code'), ('l2_code', 'l3_code')]
+        rel_mappings = [
+            {**sheet_bind,
+             'source_key_columns': [dst if inverse else src],
+             'target_key_columns': [src if inverse else dst]}
+            for src, dst in pairs
+        ]
+        draft_payload = {
+            'draft_id': f'draft_{owner}',
+            'entities': [item_def, fact_def],
+            'relations': [
+                {
+                    'type': rel_type,
+                    'source_type': item_type,
+                    'target_type': item_type,
+                    'hierarchy_orientation': 'child_to_parent' if inverse else 'parent_to_child',
+                    'mappings': rel_mappings,
+                },
+                {
+                    'type': f'{owner}_fact_ref',
+                    'source_type': fact_type,
+                    'target_type': item_type,
+                    'mappings': [{**fact_bind, 'source_key_columns': ['fact_id'], 'target_key_columns': ['metriccode']}],
+                },
+            ],
+        }
+        fact_rows = [(f'{owner}_F1', f'{owner}记录', 'L3_01')]
+        with MemorySource([sheet, fact_table], {sheet.qualified_name: rows, fact_table.qualified_name: fact_rows}) as src:
+            res = execute_draft(draft_payload, [src], [sheet, fact_table])
+        assert res['passed'], res['diagnostics']
+        graph = res['graph']
+        graph.update(draft_id=draft_payload['draft_id'], draft_revision=1, access_fingerprint=f'fp_{owner}')
+        return {
+            'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ws_test2',
+            'graph': graph, 'evidence_records': {},
+        }
+
+    e1 = build_branch('extract_1', 'report_item', 'has_child', inverse=False,
+                      rows=common_rows, fact_table=fact_a, fact_type='fin_fact_1')
+    e2 = build_branch('extract_2', 'report_item_member', 'belongs_to_parent', inverse=True,
+                      rows=extra_rows, fact_table=fact_b, fact_type='fin_fact_2')
+
+    merged = merge_construction_graphs([e1, e2])
+    assert merged == merge_construction_graphs([e2, e1])
+    # 5 shared Sheet1 nodes collapse cleanly across differing entity type names & reversed orientation;
+    # 1 extra Sheet1 leaf in e2 + 2 branch-private Gauss fact nodes remain intact => 8 total nodes.
+    assert len(merged['nodes']) == 8
+    item_codes = [n['identity']['report_item_code'] for n in merged['nodes'] if 'report_item_code' in n['identity']]
+    assert sorted(item_codes) == ['L1_01', 'L2_01', 'L2_02', 'L3_01', 'L3_02', 'L3_99']
+    shared_leaf = next(n for n in merged['nodes'] if n['identity'].get('report_item_code') == 'L3_01')
+    contributors = {
+        origin.get('contributor_id') or support.get('contributor_id')
+        for support in shared_leaf['supports']
+        for origin in (support.get('execution_origins') or [support])
+    }
+    assert contributors == {'extract_1', 'extract_2'}
+    # Both Gauss fact edges now point to the exact same unified Sheet1 leaf node!
+    fact_edges = [e for e in merged['edges'] if e['type'].endswith('_fact_ref')]
+    assert len(fact_edges) == 2 and {e['target'] for e in fact_edges} == {shared_leaf['id']}
+
+    # Also verify hierarchy_replay handles unknown-scope Sheet1 directly when e2 has an extra
+    # unshared level binding (so observed_identity cannot rename e2's whole entity type).
+    sheet4 = TableSpec(source_id='shared_xlsx', name='Sheet1', columns=[
+        ColumnSpec(name=c) for c in ('l1_code', 'l1_name', 'l2_code', 'l2_name', 'l3_code', 'l3_name', 'l4_code', 'l4_name')
+    ])
+    rows4 = [
+        ('L1_01', '财务收入', 'L2_01', '净销售收入', 'L3_01', '产品净收入', 'L4_01', '硬件净收入'),
+        ('L1_01', '财务收入', 'L2_02', '拨备', 'L3_02', '坏账准备', 'L4_02', '应收坏账准备'),
+    ]
+    sheet_bind = {'source_id': 'shared_xlsx', 'table': 'Sheet1', 'applicability': {'status': 'global'}}
+    e2_l4_draft = {
+        'draft_id': 'draft_e2_l4',
+        'entities': [{
+            'type': 'report_item_member', 'key_names': ['report_item_code'], 'identity_scope': 'unknown',
+            'mappings': [
+                {**sheet_bind, 'key_columns': [kc], 'label_column': lc}
+                for kc, lc in (('l1_code', 'l1_name'), ('l2_code', 'l2_name'), ('l3_code', 'l3_name'), ('l4_code', 'l4_name'))
+            ],
+        }],
+        'relations': [{
+            'type': 'belongs_to_parent', 'source_type': 'report_item_member', 'target_type': 'report_item_member',
+            'hierarchy_orientation': 'child_to_parent',
+            'mappings': [
+                {**sheet_bind, 'source_key_columns': [dst], 'target_key_columns': [src]}
+                for src, dst in (('l1_code', 'l2_code'), ('l2_code', 'l3_code'), ('l3_code', 'l4_code'))
+            ],
+        }],
+    }
+    with MemorySource([sheet4], {sheet4.qualified_name: rows4}) as src4:
+        res4 = execute_draft(e2_l4_draft, [src4], [sheet4])
+    assert res4['passed'], res4['diagnostics']
+    g4 = res4['graph']
+    g4.update(draft_id='draft_e2_l4', draft_revision=1, access_fingerprint='fp_e2_l4')
+    e2_l4 = {'contributor_id': 'extract_2', 'kind': 'unit', 'source_namespace': 'ws_test2',
+             'graph': g4, 'evidence_records': {}}
+    merged_h = merge_construction_graphs([e1, e2_l4])
+    # L1_01, L2_01, L2_02 share identical direct hierarchy neighborhoods => all 3 collapse deterministically
+    # via hierarchy_replay even under identity_scope: unknown and differing entity types.
+    # L3_01/L3_02 gained extra L4 children only in e2_l4 (different_neighborhood) => safely stay separate.
+    assert merged_h['fusion_diagnostics']['hierarchy_replay_collapsed_nodes'] == 3
+    h_counts = {
+        code: sum(1 for n in merged_h['nodes'] if n['identity'].get('report_item_code') == code)
+        for code in ('L1_01', 'L2_01', 'L2_02', 'L3_01', 'L3_02', 'L4_01', 'L4_02')
+    }
+    assert h_counts == {'L1_01': 1, 'L2_01': 1, 'L2_02': 1, 'L3_01': 2, 'L3_02': 2, 'L4_01': 1, 'L4_02': 1}
+
+    # Negative guard: scoped identity_scope must never enter unknown-scope hierarchy replay.
+    e2_scoped = build_branch('extract_2', 'report_item_member', 'belongs_to_parent', inverse=True,
+                             rows=extra_rows, fact_table=fact_b, fact_type='fin_fact_2', scoped=True)
+    merged_scoped = merge_construction_graphs([e1, e2_scoped])
+    scoped_items = [n for n in merged_scoped['nodes'] if 'report_item_code' in n['identity']]
+    assert len(scoped_items) == 11
+
+
+def test_multi_support_projection_proposal_verifies_and_keeps_negative_guards(tmp_path):
+    from lightgraph.construction.access import access_fingerprint
+    from lightgraph.construction.projection_proposals import attach_runtime_grants
+    from lightgraph.construction.snapshot_registry import register_access_context
+    from lightgraph.construction.workflow import build_unit_config
+
+    cfg = RunConfig.model_validate({
+        'sources': [
+            {'id': 'shared_xlsx', 'kind': 'csv_file', 'path': str(tmp_path / 'sheet.csv'), 'table_name': 'Sheet1',
+             'encoding': 'utf-8', 'delimiter': ',', 'header': True, 'null_values': [''], 'type_inference': 'text'},
+            {'id': 'gauss', 'kind': 'gauss_database', 'dsn_env': 'DB', 'allow_fact_data': True,
+             'allowed_tables': ['dm.fin_1', 'dm.fin_2']},
+        ],
+        'isolation_domain': 'ws_multi',
+        'workflow': {'units': [
+            {'unit_id': 'e1', 'source_table_overrides': {'gauss': ['dm.fin_1']}},
+            {'unit_id': 'e2', 'source_table_overrides': {'gauss': ['dm.fin_2']}},
+        ]},
+    })
+
+    def make_multi_support_unit(owner, entity_type, rel_type, gauss_table, prop_name):
+        sheet_src = {'source_id': 'shared_xlsx', 'schema': 'public', 'table': 'Sheet1'}
+        gauss_src = {'source_id': 'gauss', 'schema': 'dm', 'table': gauss_table}
+        parent = {
+            'id': f'{owner}_p', 'type': entity_type,
+            'identity': {'report_item_code': 'P01'}, 'identity_types': {'report_item_code': 'text'},
+            'label': '拨备', 'properties': {prop_name: ['v1']},
+            'supports': [
+                {
+                    'scope_ref': 'public', 'contributor_id': owner, 'label': '拨备', 'observed_label': '拨备',
+                    'properties': {prop_name: ['v1']},
+                    'business_context': {'status': 'global', 'dimensions': {}},
+                    'source_row_witness': {'kind': 'excel_rows_v1', 'snapshot': 'a' * 64, 'rows': [[2, 2]]},
+                    'provenance': {
+                        'definition': entity_type, 'mapping': 0, 'source': sheet_src,
+                        'key_columns': ['l1_code'], 'label_column': 'l1_name',
+                        'columns': ['l1_code', 'l1_name', f'{prop_name}_col'],
+                        'property_columns': {prop_name: f'{prop_name}_col'},
+                        'scope_columns': [], 'evidence_refs': ['e1'],
+                    },
+                },
+                # Extra support on another Sheet1 level column (L2) — previously killed by len(own) != len(supports)!
+                {
+                    'scope_ref': 'public', 'contributor_id': owner, 'label': '拨备', 'observed_label': '拨备',
+                    'properties': {prop_name: ['v1']},
+                    'business_context': {'status': 'global', 'dimensions': {}},
+                    'source_row_witness': {'kind': 'excel_rows_v1', 'snapshot': 'a' * 64, 'rows': [[3, 3]]},
+                    'provenance': {
+                        'definition': entity_type, 'mapping': 1, 'source': sheet_src,
+                        'key_columns': ['l2_code'], 'label_column': 'l2_name',
+                        'columns': ['l2_code', 'l2_name', f'{prop_name}_col'],
+                        'property_columns': {prop_name: f'{prop_name}_col'},
+                        'scope_columns': [], 'evidence_refs': ['e1'],
+                    },
+                },
+                # Extra support on branch-private Gauss table — previously also killed by len(own) & _grant_covers!
+                {
+                    'scope_ref': 'public', 'contributor_id': owner, 'label': '拨备', 'observed_label': '拨备',
+                    'properties': {},
+                    'business_context': {'status': 'global', 'dimensions': {}},
+                    'provenance': {
+                        'definition': entity_type, 'mapping': 2, 'source': gauss_src,
+                        'key_columns': ['metriccode'], 'label_column': 'metricname',
+                        'columns': ['metriccode', 'metricname'],
+                        'scope_columns': [], 'evidence_refs': ['e2'],
+                    },
+                },
+            ],
+        }
+        child = {
+            'id': f'{owner}_c', 'type': entity_type,
+            'identity': {'report_item_code': 'C01'}, 'identity_types': {'report_item_code': 'text'},
+            'label': '坏账准备', 'properties': {},
+            'supports': [{
+                'scope_ref': 'public', 'contributor_id': owner, 'label': '坏账准备', 'observed_label': '坏账准备',
+                'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'source_row_witness': {'kind': 'excel_rows_v1', 'snapshot': 'a' * 64, 'rows': [[2, 2]]},
+                'provenance': {
+                    'definition': entity_type, 'mapping': 1, 'source': sheet_src,
+                    'key_columns': ['l2_code'], 'label_column': 'l2_name',
+                    'columns': ['l2_code', 'l2_name'],
+                    'scope_columns': [], 'evidence_refs': ['e1'],
+                },
+            }],
+        }
+        fact = {
+            'id': f'{owner}_fact', 'type': f'{owner}_Fact',
+            'identity': {'fid': 'F1'}, 'identity_types': {'fid': 'text'},
+            'label': '事实1', 'properties': {},
+            'supports': [{
+                'scope_ref': 'public', 'contributor_id': owner, 'label': '事实1', 'observed_label': '事实1',
+                'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {
+                    'definition': f'{owner}_Fact', 'mapping': 0, 'source': gauss_src,
+                    'key_columns': ['fid'], 'label_column': 'fname',
+                    'columns': ['fid', 'fname'], 'scope_columns': [], 'evidence_refs': ['e2'],
+                },
+            }],
+        }
+        edges = [
+            {
+                'id': f'{owner}_h', 'type': rel_type, 'source': parent['id'], 'target': child['id'],
+                'supports': [{
+                    'scope_ref': 'public', 'contributor_id': owner,
+                    'business_context': {'status': 'global', 'dimensions': {}},
+                    'source_row_witness': {'kind': 'excel_rows_v1', 'snapshot': 'a' * 64, 'rows': [[2, 2]]},
+                    'provenance': {
+                        'definition': rel_type, 'mapping': 0, 'source': sheet_src,
+                        'source_key_columns': ['l1_code'], 'target_key_columns': ['l2_code'],
+                        'columns': ['l1_code', 'l2_code'], 'scope_columns': [], 'evidence_refs': ['e1'],
+                    },
+                }],
+            },
+            {
+                'id': f'{owner}_f', 'type': f'{owner}_uses', 'source': fact['id'], 'target': parent['id'],
+                'supports': [{
+                    'scope_ref': 'public', 'contributor_id': owner,
+                    'business_context': {'status': 'global', 'dimensions': {}},
+                    'provenance': {
+                        'definition': f'{owner}_uses', 'mapping': 0, 'source': gauss_src,
+                        'source_key_columns': ['fid'], 'target_key_columns': ['metriccode'],
+                        'columns': ['fid', 'metriccode'], 'scope_columns': [], 'evidence_refs': ['e2'],
+                    },
+                }],
+            },
+        ]
+        gauss_only = {
+            'id': f'{owner}_gonly', 'type': entity_type,
+            'identity': {'report_item_code': f'G_{owner}'}, 'identity_types': {'report_item_code': 'text'},
+            'label': f'私有指标_{owner}', 'properties': {},
+            'supports': [{
+                'scope_ref': 'public', 'contributor_id': owner,
+                'label': f'私有指标_{owner}', 'observed_label': f'私有指标_{owner}',
+                'properties': {}, 'business_context': {'status': 'global', 'dimensions': {}},
+                'provenance': {
+                    'definition': entity_type, 'mapping': 2, 'source': gauss_src,
+                    'key_columns': ['metriccode'], 'label_column': 'metricname',
+                    'columns': ['metriccode', 'metricname'],
+                    'scope_columns': [], 'evidence_refs': ['e2'],
+                },
+            }],
+        }
+        graph = {
+            'format_version': 1, 'target': 'graph', 'status': 'published',
+            'support_visibility_version': 1,
+            'definitions': {
+                'entities': [
+                    {'type': entity_type, 'key_names': ['report_item_code'], 'identity_origin': 'row',
+                     'identity_scope': 'unknown'},
+                    {'type': f'{owner}_Fact', 'key_names': ['fid'], 'identity_origin': 'row',
+                     'identity_scope': 'unknown'},
+                ],
+                'relations': [
+                    {'type': rel_type, 'source_type': entity_type, 'target_type': entity_type,
+                     'hierarchy_orientation': 'parent_to_child'},
+                    {'type': f'{owner}_uses', 'source_type': f'{owner}_Fact', 'target_type': entity_type,
+                     'hierarchy_orientation': 'none'},
+                ],
+            },
+            'nodes': [parent, child, gauss_only, fact], 'edges': edges, 'evidence_refs': ['e1', 'e2'],
+        }
+        return {'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ws_multi', 'graph': graph}
+
+    u1 = make_multi_support_unit('e1', 'report_item', 'has_child', 'fin_1', 'attr_a')
+    u2 = make_multi_support_unit('e2', 'report_item_member', 'parent_of', 'fin_2', 'attr_b')
+    artifacts = {}
+    for unit_item, ucfg in zip((u1, u2), cfg.workflow.units, strict=True):
+        out = tmp_path / ucfg.unit_id
+        scoped = build_unit_config(cfg, ucfg, unit_output_dir=out)
+        fp = access_fingerprint(scoped)
+        unit_item['graph']['access_fingerprint'] = fp
+        pid = register_access_context(out / 'construction', scoped)
+        artifacts[ucfg.unit_id] = {
+            'artifact_status': 'committed', 'node_id': ucfg.unit_id, 'contributor_kind': 'unit',
+            'graph_kind': 'node_delta', 'access_fingerprint': fp, 'result_policy_id': pid,
+        }
+    assert artifacts['e1']['access_fingerprint'] != artifacts['e2']['access_fingerprint']
+
+    granted = attach_runtime_grants([u1, u2], cfg, artifacts)
+    analysis = analyze_overlap_patterns(granted)
+    card = next(p for p in analysis.patterns if p['kind'] == 'entity' and p['basis'] == 'same_physical_key'
+                and p['witness_binding']['key_columns'] == ['l1_code'])
+    alignment = []
+    for i, m in enumerate(card['members']):
+        r_idx = next(j for j, r in enumerate(m['roles']) if r['end'] == 'source' and r['source_indexes'])
+        alignment.append({'member_index': i, 'source_index': m['roles'][r_idx]['source_indexes'][0], 'role_index': r_idx})
+    policy, (report,) = verify_projection_proposals(
+        MergePolicyConfig(), granted, [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+    assert report['verified_groups'] == 1, report
+    assert report['verified_groups_by_basis'] == {'same_physical_hierarchy_projection': 1}
+    assert report['access_basis'] == 'same_frozen_table_grant'
+    merged = merge_construction_graphs(granted, merge_policy=policy)
+    assert merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 1
+
+    # Negative guard 1: conflicting label on extra support must still be rejected.
+    bad_label = deepcopy(granted)
+    bad_label[1]['graph']['nodes'][0]['supports'][2]['label'] = '冲突名称'
+    bad_label[1]['graph']['nodes'][0]['supports'][2]['observed_label'] = '冲突名称'
+    _, (lbl_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), bad_label, [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+    assert lbl_rep['verified_groups'] == 0 and lbl_rep['rejected_keys_by_reason'] == {'missing_or_conflicting_names': 1}
+
+    # Negative guard 2: inherited support on extra binding must still be rejected.
+    bad_inh = deepcopy(granted)
+    bad_inh[1]['graph']['nodes'][0]['supports'][2]['inherited_from'] = {'base_id': 'prev'}
+    _, (inh_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), bad_inh, [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+    assert inh_rep['verified_groups'] == 0
+    assert inh_rep['rejected_keys_by_reason'] == {'unverified_name_or_other_bindings': 1}
+
+    # Negative guard 3: missing/ungranted Sheet1 runtime grant must still fail unverified_access_fingerprint.
+    _, (no_grant_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), [u1, u2], [card],
+        [{'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}])
+    assert no_grant_rep['verified_groups'] == 0
+    assert no_grant_rep['rejected_keys_by_reason'] == {'unverified_access_fingerprint': 1}
+
+    # Also verify overlap_binding_evidence retains matching_observed_names for multi-level Sheet1-only families.
+    sheet_only = deepcopy(granted)
+    for item in sheet_only:
+        item['graph']['nodes'] = [n for n in item['graph']['nodes']
+                                  if 'report_item_code' in n['identity'] and not n['id'].endswith('_gonly')]
+        item['graph']['nodes'][0]['supports'] = item['graph']['nodes'][0]['supports'][:2]  # L1 + L2 on Sheet1 only
+        item['graph']['edges'] = [e for e in item['graph']['edges'] if e['id'].endswith('_h')]
+    sheet_analysis = analyze_overlap_patterns(sheet_only)
+    sheet_card = next(p for p in sheet_analysis.patterns if p['kind'] == 'entity' and p['basis'] == 'same_physical_key'
+                      and p['witness_binding']['key_columns'] == ['l1_code'])
+    assert sheet_card['binding_comparisons']['rows'][0]['matching_observed_names'] == 1
+    assert sheet_card['binding_comparisons']['rows'][0]['unverified_names'] == 0
+
+
+def test_shared_table_relation_proposals_verify_under_partitioned_branch_grants(tmp_path):
+    from lightgraph.construction.access import access_fingerprint
+    from lightgraph.construction.projection_proposals import attach_runtime_grants
+    from lightgraph.construction.relation_proposals import annotate_relation_meanings, verify_relation_proposals
+    from lightgraph.construction.snapshot_registry import register_access_context
+    from lightgraph.construction.workflow import build_unit_config
+    from lightgraph.tests.test_relation_proposals import _case
+
+    graph, inputs, card, decision = _case()
+    # Set up partitioned Gauss tables + shared Excel/table source with differing unit access_fingerprints.
+    prov_src = card['sources'][0]
+    cfg = RunConfig.model_validate({
+        'sources': [
+            {'id': prov_src['source_id'], 'kind': 'gauss_database', 'dsn_env': 'DB', 'allow_fact_data': True,
+             'allowed_tables': [f"{prov_src['schema']}.{prov_src['table']}", 'dm.part_a', 'dm.part_b']},
+        ],
+        'isolation_domain': 'ws_rel',
+        'workflow': {'units': [
+            {'unit_id': 'branch-a', 'source_table_overrides': {
+                prov_src['source_id']: [f"{prov_src['schema']}.{prov_src['table']}", 'dm.part_a']}},
+            {'unit_id': 'branch-b', 'source_table_overrides': {
+                prov_src['source_id']: [f"{prov_src['schema']}.{prov_src['table']}", 'dm.part_b']}},
+        ]},
+    })
+    artifacts = {}
+    for item, ucfg in zip(inputs, cfg.workflow.units, strict=True):
+        out = tmp_path / ucfg.unit_id
+        scoped = build_unit_config(cfg, ucfg, unit_output_dir=out)
+        fp = access_fingerprint(scoped)
+        item['source_namespace'] = 'ws_rel'
+        item['graph']['access_fingerprint'] = fp
+        pid = register_access_context(out / 'construction', scoped)
+        artifacts[ucfg.unit_id] = {
+            'artifact_status': 'committed', 'node_id': ucfg.unit_id, 'contributor_kind': 'unit',
+            'graph_kind': 'node_delta', 'access_fingerprint': fp, 'result_policy_id': pid,
+        }
+    assert artifacts['branch-a']['access_fingerprint'] != artifacts['branch-b']['access_fingerprint']
+    for edge in graph['edges']:
+        edge['supports'][0]['provenance']['scope_columns'] = []
+    card['reasons'].append('unverified_access_fingerprint')
+    annotate_relation_meanings([card], inputs)
+
+    # Without runtime grants, unverified_access_fingerprint still rejects.
+    ungranted, = verify_relation_proposals(graph, [card], [decision])
+    assert ungranted['confirmed_fact_groups'] == 0
+    assert ungranted['rejected_by_reason'] == {'unverified_access_fingerprint': 2}
+
+    # With matching frozen table grants on the shared table, the relation fact verifies cleanly.
+    granted = attach_runtime_grants(inputs, cfg, artifacts)
+    verified, = verify_relation_proposals(graph, [card], [decision], inputs=granted)
+    assert verified['confirmed_fact_groups'] == 1 and verified['grouped_output_edges'] == 2
+    assert verified['rejected_by_reason'] == {}
+
+    # Negative guard: revoked/narrowed grant on the shared table still rejects.
+    narrowed_cfg = cfg.model_copy(deep=True)
+    narrowed_cfg.workflow.units[1].source_table_overrides[prov_src['source_id']] = ['dm.part_b']
+    out_b = tmp_path / 'branch-b-narrow'
+    scoped_b = build_unit_config(narrowed_cfg, narrowed_cfg.workflow.units[1], unit_output_dir=out_b)
+    fp_b = access_fingerprint(scoped_b)
+    inputs_narrow = deepcopy(inputs)
+    inputs_narrow[1]['graph']['access_fingerprint'] = fp_b
+    pid_b = register_access_context(out_b / 'construction', scoped_b)
+    artifacts_narrow = {**artifacts, 'branch-b': {
+        **artifacts['branch-b'], 'access_fingerprint': fp_b, 'result_policy_id': pid_b,
+    }}
+    narrow_granted = attach_runtime_grants(inputs_narrow, narrowed_cfg, artifacts_narrow)
+    rejected, = verify_relation_proposals(graph, [card], [decision], inputs=narrow_granted)
+    assert rejected['confirmed_fact_groups'] == 0
+    assert rejected['rejected_by_reason'] == {'unverified_access_fingerprint': 2}
+
+
+def test_same_physical_key_pattern_survives_wide_family_over_max_members_bindings():
+    a = unit('e1', 'report_item', 'report_item_code', table='Sheet1', column='l1_code')
+    b = unit('e2', 'report_item_member', 'report_item_code', table='Sheet1', column='l1_code')
+    # Add 15 disjoint Gauss table supports to each branch => 1 + 15 + 15 = 31 > MAX_MEMBERS (24).
+    for prefix, item in (('a_tbl_', a), ('b_tbl_', b)):
+        base_support = item['graph']['nodes'][0]['supports'][0]
+        for idx in range(15):
+            extra = deepcopy(base_support)
+            extra['provenance']['source'] = {'source_id': 'db', 'schema': 'dm', 'table': f'{prefix}{idx}'}
+            item['graph']['nodes'][0]['supports'].append(extra)
+    analysis = analyze_overlap_patterns([a, b])
+    sheet_patterns = [
+        p for p in analysis.patterns
+        if p['kind'] == 'entity' and p['basis'] == 'same_physical_key'
+        and p['witness_binding']['table'] == 'Sheet1'
+    ]
+    assert len(sheet_patterns) == 1
+    assert len(sheet_patterns[0]['sources']) == 1
+    assert sheet_patterns[0]['sources'][0] == sheet_patterns[0]['witness_binding']
+

@@ -1,9 +1,11 @@
 """Verify proposed relation facts on the merged graph and retain every contributing edge."""
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 
 from lightgraph.contracts import digest
 from lightgraph.hierarchy_bindings import mapped_direction
 
+from .projection_access import common_table_grant
 from .relation_assertions import assertion_signature, support_address
 
 
@@ -73,7 +75,34 @@ def annotate_relation_meanings(patterns, inputs):
     return patterns
 
 
-def _verify(pattern, selected, candidates, definitions, nodes):
+def _edge_within_table_grant(edge, table_address, table_grant):
+    scope_columns, allowed_columns = table_grant
+    supports = edge.get('supports') or ()
+    if not supports:
+        return False
+    for support in supports:
+        p = support.get('provenance') or {}
+        if (support_address(support) != table_address or p.get('scope_columns') != list(scope_columns)
+                or not support.get('scope_ref') or not scope_columns and support['scope_ref'] != 'public'
+                or support.get('inherited_from') or support.get('lookup_matches')
+                or p.get('source_lookup') or p.get('target_lookup')):
+            return False
+        if allowed_columns is not None:
+            columns = p.get('columns')
+            if not isinstance(columns, list) or not columns or p.get('predicate'):
+                return False
+            used = set(scope_columns)
+            for field in ('source_key_columns', 'target_key_columns', 'context_columns'):
+                used.update(p.get(field) or ())
+            used.update((p.get('property_columns') or {}).values())
+            used.update((p.get('business_context_mapping') or {}).get('columns', {}).values())
+            used.update((support.get('row_context') or {}).get('values', {}))
+            if not used <= set(columns) | set(scope_columns) or not (used | set(columns)) <= allowed_columns:
+                return False
+    return True
+
+
+def _verify(pattern, selected, candidates, definitions, nodes, *, table_grant=None):
     pid = pattern['pattern_id']
     source, = pattern['sources']
     requested = ((source['source_id'], source['schema'], source['table']),
@@ -109,7 +138,8 @@ def _verify(pattern, selected, candidates, definitions, nodes):
             reason = None
             if 'unverified_source_namespace' in pattern.get('reasons', ()):
                 reason = 'unverified_source_namespace'
-            elif 'unverified_access_fingerprint' in pattern.get('reasons', ()):
+            elif 'unverified_access_fingerprint' in pattern.get('reasons', ()) and (
+                    table_grant is None or not _edge_within_table_grant(edge, requested[0], table_grant)):
                 reason = 'unverified_access_fingerprint'
             elif (left not in nodes or right not in nodes or not definition.get('source_type')
                   or nodes[left] != definition['source_type'] or nodes[right] != definition.get('target_type')):
@@ -154,7 +184,7 @@ def _verify(pattern, selected, candidates, definitions, nodes):
             'groups': facts}
 
 
-def verify_relation_proposals(merged, patterns, decisions):
+def verify_relation_proposals(merged, patterns, decisions, *, inputs=None):
     """Store edge IDs in the restricted review sidecar only; shared UI uses group counts."""
     patterns = {p['pattern_id']: p for p in patterns if p['kind'] == 'relation'}
     issued = {}
@@ -173,6 +203,7 @@ def verify_relation_proposals(merged, patterns, decisions):
         return []
     definitions = {d['type']: d for d in merged['definitions']['relations']}
     nodes = {n['id']: n.get('type') for n in merged['nodes']}
+    inputs_by_owner = {c['contributor_id']: c for c in (inputs or ()) if isinstance(c, dict) and c.get('contributor_id')}
     candidates = defaultdict(list)
     for edge in merged['edges']:
         members = set()
@@ -183,8 +214,19 @@ def verify_relation_proposals(merged, patterns, decisions):
             routed.update(type_routes.get(edge['type'], ()))
         for pid in routed:
             candidates[pid].append((edge, members))
-    reports = [_verify(patterns[pid], selected, candidates[pid], definitions, nodes)
-               for pid, selected in sorted(issued.items())]
+    reports = []
+    for pid, selected in sorted(issued.items()):
+        pattern = patterns[pid]
+        table_grant = None
+        if 'unverified_access_fingerprint' in pattern.get('reasons', ()) and inputs_by_owner:
+            owners = sorted({owner for owner, _ in selected})
+            if owners and all(owner in inputs_by_owner for owner in owners) and len(pattern.get('sources') or ()) == 1:
+                src = pattern['sources'][0]
+                table_grant = common_table_grant(
+                    [inputs_by_owner[owner] for owner in owners],
+                    SimpleNamespace(source_id=src['source_id'], schema_name=src['schema'], table=src['table']),
+                )
+        reports.append(_verify(pattern, selected, candidates[pid], definitions, nodes, table_grant=table_grant))
     claimed = Counter(eid for r in reports for group in r['groups'] for eid in group['edge_ids'])
     for report in reports:
         disjoint = []

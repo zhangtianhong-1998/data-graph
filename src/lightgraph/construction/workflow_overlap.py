@@ -70,18 +70,19 @@ def merge_with_overlap_review(config, node, policy, inputs, input_ids, artifacts
             check_cancelled()
             try:
                 effective = apply_overlap_decisions(policy, analysis, result['selected_pattern_ids'])
-                if any(d['action'] == 'propose' for d in result['decisions']):
+                if any(d['action'] in {'propose', 'propose_relation'} for d in result['decisions']):
                     from .projection_proposals import attach_runtime_grants, verify_projection_proposals
                     local_inputs = attach_runtime_grants(project_checkpoint_inputs(inputs, source_namespace),
                                                          config, artifacts)
-                    effective, proposal_checks = verify_projection_proposals(
-                        effective, local_inputs, patterns, result['decisions'])
-                    check_cancelled()
-                    from .overlap_feedback import reconsider_source_selections
-                    effective, proposal_checks = reconsider_source_selections(
-                        config, node, local_inputs, patterns, result, effective, proposal_checks,
-                        model_api_key=model_api_key, check_cancelled=check_cancelled, on_model_call=on_model_call,
-                        deadline=deadline)
+                    if any(d['action'] == 'propose' for d in result['decisions']):
+                        effective, proposal_checks = verify_projection_proposals(
+                            effective, local_inputs, patterns, result['decisions'])
+                        check_cancelled()
+                        from .overlap_feedback import reconsider_source_selections
+                        effective, proposal_checks = reconsider_source_selections(
+                            config, node, local_inputs, patterns, result, effective, proposal_checks,
+                            model_api_key=model_api_key, check_cancelled=check_cancelled, on_model_call=on_model_call,
+                            deadline=deadline)
             except LightGraphError as exc:
                 if exc.code not in {'invalid_overlap_pattern_decision', 'overlap_pattern_policy_conflict'}:
                     raise
@@ -108,7 +109,7 @@ def merge_with_overlap_review(config, node, policy, inputs, input_ids, artifacts
         merged = merge_construction_graphs(inputs, target_access_fingerprint=access, merge_policy=effective)
     check_cancelled()
     applied = merged.get('fusion_diagnostics', {}).get('model_verified_projections', {})
-    relation_checks = verify_relation_proposals(merged, patterns, result['decisions'])
+    relation_checks = verify_relation_proposals(merged, patterns, result['decisions'], inputs=local_inputs)
     check_cancelled()
     applied_by_pattern = applied.get('applied_by_pattern', {}) if not fallback else {}
     for row in proposal_checks:

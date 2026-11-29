@@ -27,8 +27,13 @@ class BindingComparisons:
             if not family.problems.intersection({'multiple_members_in_one_projection', 'incomplete_source_binding',
                                                  'source_cell_conflict'}):
                 # Format 1 stores observed names per type and key. Attribute a name
-                # to a physical binding only when this key occurs at exactly one.
-                occurrences = Counter(key for keys in family.by_source.values() for key in keys)
+                # to a physical binding when all bindings for this key belong to one
+                # physical table (e.g. L1..L5 on one worksheet), while staying
+                # conservative when the key spans multiple distinct tables.
+                by_table = {}
+                for binding, keys in family.by_source.items():
+                    by_table.setdefault(binding[:3], set()).update(keys)
+                occurrences = Counter(key for keys in by_table.values() for key in keys)
                 self.counts['alias_sections'] += 1
                 names = {key: label for key, label, _ in self.family_rows[slot].get('aliases', ())
                          if occurrences[key] == 1}

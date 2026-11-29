@@ -322,8 +322,9 @@ def build_unit_config(
     shared_tables = _shared_unit_tables(project_config, unit)
     shared_note = (
         f'\n共享来源：{", ".join(shared_tables)}（跨单元共用）。'
-        '保持 `key_names` 一致、父子层级填 `hierarchy_orientation`、通用表填 `applicability: {status: global}`、'
-        '`context_columns` 仅留必要路径列；无跨表共享文档时保持默认 `identity_scope: unknown` 由同源重放自动对齐。'
+        '保持实体类型名简洁稳定（勿加无业务含义的 `_member`/`_item` 任意后缀）、`key_names` 一致、'
+        '父子层级明确填 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`）、通用目录表填 `applicability: {status: global}`、'
+        '`context_columns` 仅留必要路径列；若本单元私有事实表引用了共享目录表的同一编码，优先按真实外键/语义关联到共享目录实体或复用文档口径声明。'
         if shared_tables else ''
     )
     extra_parts.append(
@@ -331,7 +332,8 @@ def build_unit_config(
         '仅处理本单元授权表，按表/主题拆分为小草稿并验证通过即发布（勿把全部表堆入同一份超长草稿，避免反复重写）。'
         '跨单元一致性：`key_names` 用物理编码列 `lower_snake_case`（多层级列如 `L1..L5` 用去层级业务编码名，禁退化为裸 `code`）；'
         '单列编码唯一时勿将名称列塞入 `key_columns`；明确填写 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）'
-        '与 `applicability`（通用表填 `global`）；有共享编码文档时补充 `identity_scope`/`identity_domain`/`identity_evidence_refs`/`identity_explanations`。'
+        '与 `applicability`（通用表填 `global`）；只要数据文档（含单表中文说明）明确说明了统一企业编码体系，即声明 `identity_scope: global`、'
+        '`identity_domain`、`identity_evidence_refs` 与逐字 `identity_explanations`（无文档佐证的私有表保持默认 `identity_scope: unknown`）。'
         + shared_note
     )
     if unit.goal_markdown and unit.goal_markdown.strip():
