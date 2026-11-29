@@ -731,7 +731,7 @@ def test_redundant_label_in_composite_key_escalates_to_warning_and_parallel_unit
         ),
     )
     scoped = build_unit_config(cfg, cfg.workflow.units[0], unit_output_dir='/tmp/u1')
-    assert '跨单元共享来源约定' in scoped.goal_markdown
+    assert '共享来源' in scoped.goal_markdown
     assert 'shared_xlsx.Sheet1' in scoped.goal_markdown
 
 
@@ -1106,3 +1106,68 @@ def test_shared_excel_sheet_merges_via_source_replay_without_any_yaml_document()
     assert merged['fusion_diagnostics']['source_replay_collapsed_nodes'] == 2
     target_node = next(n for n in merged['nodes'] if n['identity']['report_item_code'] == 'GEO_PL_91750')
     assert sorted(target_node['properties']['src_tag']) == ['extract_2', 'extract_3']
+
+
+def test_read_material_draft_and_document_never_double_wrap_and_context_limits_scale(tmp_path):
+    from lightgraph.construction.harness import HarnessOptions, profile_patch
+    from lightgraph.construction.result_materials import result_token_limit, token_size
+    from lightgraph.construction.tools import ConstructionTools
+    from lightgraph.construction.workspace import dump_yaml, safe_load_yaml
+    from lightgraph.tests.test_construction_tools import config_for, draft
+
+    # 1) Scaling working_context_tokens > 32768 scales payload, retainTokens, and result_token_limit.
+    for target, exp_payload, exp_retain, exp_result in [
+        (32768, 4096, 8192, 4096),
+        (65536, 8192, 16384, 8192),
+        (131072, 16384, 32768, 16384),
+    ]:
+        opts = HarnessOptions(model='local-model', base_url='http://127.0.0.1:9/v1', working_context_tokens=target)
+        patch = profile_patch(tmp_path / 'config.yaml', tmp_path, opts)
+        plugins = {p['id']: p for p in patch[-1]['insert']}
+        assert plugins['graph-context-retention']['config']['maxPayloadTokens'] == exp_payload
+        assert plugins['graph-compaction']['config']['retainTokens'] == exp_retain
+        cfg = config_for(tmp_path)
+        cfg.model.working_context_tokens = target
+        assert result_token_limit(cfg.resolved_model) == exp_result
+
+    # 2) bounded_call('read_material', 'draft:...' / 'document:...') never double-wraps into result:<sha256>.
+    cfg = config_for(tmp_path)
+    doc = tmp_path / 'cn_dict.md'
+    doc.write_text('---\nid: cn_dict\npurpose: data_description\n---\n# 字段列表\n' + '指标编码与财务层级口径说明。' * 1200,
+                   encoding='utf-8')
+    cfg.documents = [str(doc)]
+    tools = ConstructionTools(cfg, tmp_path / 'work')
+    try:
+        big = draft(tools.describe_sources()['tables'][0])
+        big['entities'][0]['description'] = '财务指标层级成员详细业务口径说明' * 200
+        big['entities'][0]['mappings'] *= 75
+        saved = tools.bounded_call('save_graph_draft', yaml_text=dump_yaml(big))
+        assert saved['status'] == 'ok'
+        assert 'draft_size_advice' in saved
+
+        chunks, page = [], 0
+        while True:
+            reply = tools.bounded_call('read_material', name='draft:设备', page=page)
+            assert 'result_ref' not in reply, 'draft page must not double-wrap into result:<sha256>'
+            assert token_size(reply) <= tools.result_materials.token_limit
+            assert len(reply['content']) <= 12000
+            chunks.append(reply['content'])
+            if reply['next_page'] is None:
+                break
+            page = reply['next_page']
+        restored = safe_load_yaml(''.join(chunks))
+        assert len(restored['entities'][0]['mappings']) == 75
+
+        doc_text, dpage = [], 0
+        while True:
+            dreply = tools.bounded_call('read_material', name='document:cn_dict', page=dpage)
+            assert 'result_ref' not in dreply, 'document page must not double-wrap into result:<sha256>'
+            assert token_size(dreply) <= tools.result_materials.token_limit
+            doc_text.append(dreply['section']['text'])
+            if dreply['next_page'] is None:
+                break
+            dpage = dreply['next_page']
+        assert dreply['section_fully_read'] and dreply['evidence_refs']
+        assert '指标编码与财务层级口径说明。' * 1200 in ''.join(doc_text)
+    finally:
+        tools.close()

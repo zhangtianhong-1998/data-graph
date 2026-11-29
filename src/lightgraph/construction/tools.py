@@ -36,6 +36,44 @@ from .workspace import GraphWorkspace, dump_yaml, write_yaml
 
 SKILL_ROOT = Path(__file__).parent / "skills" / "build-graph"
 DOCUMENT_PAGE_CHARS = 16000
+YAML_PAGE_CHARS = 12000
+
+
+def _token_bounded_slices(text: str, make_probe, *, max_chars: int, max_tokens: int) -> list[tuple[int, int]]:
+    """Split text into deterministic slices fitting both max_chars and result_materials.token_limit."""
+    if not text:
+        return [(0, 0)]
+    from .result_materials import token_size
+
+    def fixed_slices() -> list[tuple[int, int]]:
+        return [(start, min(len(text), start + max_chars)) for start in range(0, len(text), max_chars)]
+
+    if len(text) <= max_chars and token_size(make_probe(text)) <= max_tokens:
+        return [(0, len(text))]
+    if token_size(make_probe("")) >= max_tokens:
+        return fixed_slices()
+    slices: list[tuple[int, int]] = []
+    start = 0
+    while start < len(text):
+        upper = min(len(text), start + max_chars)
+        if token_size(make_probe(text[start:upper])) <= max_tokens:
+            slices.append((start, upper))
+            start = upper
+            continue
+        low, high = start + 1, upper - 1
+        best = start
+        while low <= high:
+            mid = (low + high) // 2
+            if token_size(make_probe(text[start:mid])) <= max_tokens:
+                best = mid
+                low = mid + 1
+            else:
+                high = mid - 1
+        if best == start:
+            return fixed_slices()
+        slices.append((start, best))
+        start = best
+    return slices
 TERMINAL_QUERY_CODES = frozenset({'query_budget_exhausted', 'db_cu_budget_exhausted',
     'run_time_budget_exhausted', 'wall_time_budget_exhausted', 'construction_time_exhausted',
     'returned_rows_budget_exhausted', 'returned_bytes_budget_exhausted'})
@@ -213,8 +251,12 @@ class ConstructionTools:
             self._document_refs = {}
             self._section_pages = {}
             self._document_pages = {}
+            self._yaml_page_cache = {}
             self._field_materials = {}
             self._declared_identity_sections = {}
+            worst_budget = {key: 10 ** max(24, len(str(value)))
+                            for key, value in self.query_budget.snapshot().items()}
+            self._worst_query_budget = worst_budget
             for section in self._sections:
                 ref = f"{section['doc_id']}@{section['revision']}:{section['section_id']}"
                 self._document_refs[ref] = section
@@ -225,8 +267,20 @@ class ConstructionTools:
                         if binding.get('scope') == 'shared' and not binding.get('incomplete'):
                             key = binding['table'], tuple(binding['key_columns'])
                             self._declared_identity_sections.setdefault(key, []).append(ref)
-                count = max(1, (len(section['text']) + DOCUMENT_PAGE_CHARS - 1) // DOCUMENT_PAGE_CHARS)
-                pages.extend((ref, part, count) for part in range(count))
+                text = section['text']
+                probe_section = {**section, "read_state": "partial"}
+                slices = _token_bounded_slices(
+                    text,
+                    lambda chunk: {
+                        "status": "ok", "section": {**probe_section, "text": chunk},
+                        "section_fully_read": True, "evidence_refs": ["e_00000000000000000000000000000000"],
+                        "next_page": 9999, "query_budget": worst_budget,
+                    },
+                    max_chars=DOCUMENT_PAGE_CHARS,
+                    max_tokens=self.result_materials.token_limit,
+                )
+                count = len(slices)
+                pages.extend((ref, start, end, part, count) for part, (start, end) in enumerate(slices))
             self._issue_document_versions()
         except Exception:
             self.close()
@@ -816,19 +870,38 @@ class ConstructionTools:
             else:
                 raise LightGraphError('graph_validation_missing')
             content = dump_yaml(value)
-            page_size = 12000
-            pages = max(1, (len(content) + page_size - 1) // page_size)
+            material_revision = digest(content)
+            base_reply = {
+                'status': 'ok', 'format': 'yaml', 'material': name,
+                **({'draft_id': draft_id, 'revision': record.revision, 'draft_state': record.status} if record else {}),
+                'material_revision': material_revision,
+                'characters': len(content),
+                'next_action': 'Concatenate content pages only when material_revision matches. '
+                    'Read the saved draft and validation directly; session history is not their canonical copy.',
+            }
+            cache_key = (name, material_revision, self.result_materials.token_limit)
+            slices = self._yaml_page_cache.get(cache_key)
+            if slices is None:
+                slices = _token_bounded_slices(
+                    content,
+                    lambda chunk: {
+                        **base_reply, 'page': 9999, 'pages': 9999,
+                        'content': chunk, 'content_is_fragment': True, 'next_page': 9999,
+                        'query_budget': self._worst_query_budget,
+                    },
+                    max_chars=YAML_PAGE_CHARS,
+                    max_tokens=self.result_materials.token_limit,
+                )
+                self._yaml_page_cache[cache_key] = slices
+            pages = len(slices)
             if page >= pages:
                 raise LightGraphError('invalid_material_page')
-            return {'status': 'ok', 'format': 'yaml', 'material': name,
-                    **({'draft_id': draft_id, 'revision': record.revision, 'draft_state': record.status} if record else {}),
-                    'material_revision': digest(content),
-                    'page': page, 'pages': pages, 'characters': len(content),
-                    'content': content[page * page_size:(page + 1) * page_size],
+            start, end = slices[page]
+            return {**base_reply,
+                    'page': page, 'pages': pages,
+                    'content': content[start:end],
                     'content_is_fragment': pages > 1,
-                    'next_page': page + 1 if page + 1 < pages else None,
-                    'next_action': 'Concatenate content pages only when material_revision matches. '
-                        'Read the saved draft and validation directly; session history is not their canonical copy.'}
+                    'next_page': page + 1 if page + 1 < pages else None}
         if name == "skill":
             return {"status": "ok", "text": (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")}
         if name == "draft_schema":
@@ -875,14 +948,13 @@ class ConstructionTools:
             pages = self._document_pages.get(doc_id, ())
             if page >= len(pages):
                 raise LightGraphError("unknown_document_page")
-            ref, part, count = pages[page]
+            ref, start, end, part, count = pages[page]
             section = self._document_refs[ref]
-            offset = part * DOCUMENT_PAGE_CHARS
             seen = self._read_chunks.setdefault(ref, set())
             seen.add(part)
             complete = len(seen) == count
             return {"status": "ok", "section": {**section,
-                    "text": section["text"][offset:offset + DOCUMENT_PAGE_CHARS],
+                    "text": section["text"][start:end],
                     "read_state": "complete" if count == 1 else "partial"},
                     "section_fully_read": complete,
                     "evidence_refs": self._issue_section(section) if complete else [],
@@ -1014,10 +1086,18 @@ class ConstructionTools:
                                 'draft_types': [[m['draft_id'], m['entity_type']] for m in first['members'][:2]]},
                            inspect={'tool': 'inspect_branch_overlap', 'draft_id': record.draft.draft_id})
         hints = self._identity_read_hints(draft, markers)
+        draft_yaml = dump_yaml(self.workspace._draft_record_payload(record)['draft'])
+        size_advice = (
+            f"Draft '{record.draft.draft_id}' is large ({len(draft_yaml)} chars). "
+            "Keep drafts modular by table/subject (publish validated small drafts separately rather than "
+            "accumulating all tables into one giant draft) to avoid context compaction churn."
+            if len(draft_yaml) > 24000 else None
+        )
         return {"status": "ok", "draft_id": record.draft.draft_id,
                 "revision": record.revision, "state": record.status,
                 "previous_revision": previous.revision if previous else None,
                 "revision_advice": advice, "branch_overlap_preview": preview,
+                **({"draft_size_advice": size_advice} if size_advice else {}),
                 'identity_evidence_state': {
                     'mappings_checked': len(markers),
                     'material_status_counts': dict(Counter(m['identity_material_status'] for m in markers.values()

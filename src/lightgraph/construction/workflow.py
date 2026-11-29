@@ -321,28 +321,17 @@ def build_unit_config(
     unit_heading = f'{unit.label} ({unit.unit_id})' if unit.label else unit.unit_id
     shared_tables = _shared_unit_tables(project_config, unit)
     shared_note = (
-        f'\n\n### 跨单元共享来源约定\n\n以下来源/表同时被其他并行单元读取：{", ".join(shared_tables)}。'
-        '在这些共享来源上建模时，请严格保持跨单元一致：\n'
-        '- 单列主键直接使用物理编码列的规范 `lower_snake_case` 作为 `key_names`；'
-        '多层级共用的同类成员（如 `L1..L5` 编码列）使用去掉层级编号后的规范业务编码名（如 `report_item_code` 或 `<实体族>_code`），'
-        '禁止退化为笼统的 `code`（除非物理列名本身就是 `code`）。\n'
-        '- 共享层级/维度表上的父子关系必须明确填写 `hierarchy_orientation`（`parent_to_child` 或 `child_to_parent`），普通非层级关联填写 `none`。\n'
-        '- 通用主数据/维度/层级成员请明确填写 `applicability: {status: global}`（限定范围时填 `scoped` 及限定列/值），避免无故留空为 `unknown`；'
-        '若无跨表共享编码文档证明跨表同一身份，共享单表实体保持默认 `identity_scope: unknown`（由同源确定性重放自动对齐，勿强行声明跨表 `global` 触发未证实冲突）；'
-        '仅当共享文档或纯单源层级探针明确支持跨源/跨层统一域时，才填写 `identity_scope: global`、`identity_domain` 与 `identity_evidence_refs`。\n'
-        '- `context_columns` 仅保留真正还原行路径或决定行语义的必要列，不要随意混入无关列，避免同源多单元观察上下文不一致。'
+        f'\n共享来源：{", ".join(shared_tables)}（跨单元共用）。'
+        '保持 `key_names` 一致、父子层级填 `hierarchy_orientation`、通用表填 `applicability: {status: global}`、'
+        '`context_columns` 仅留必要路径列；无跨表共享文档时保持默认 `identity_scope: unknown` 由同源重放自动对齐。'
         if shared_tables else ''
     )
     extra_parts.append(
         f'## 并行单元上下文 ({unit_heading})\n\n'
-        '仅处理当前单元已授权来源与表范围，产出的增量图将由项目融合器统一归并。'
-        '请保持跨单元契约一致性：\n'
-        '- `key_names` 必须采用规范 `lower_snake_case`：单列主键直接使用物理编码列名（如 `country_code`、`office_code`），'
-        '多层级列共用同一实体时使用去层级后的业务编码名（如 `report_item_code`），禁止笼统命名为裸 `code`（除非物理列名本身就是 `code`）。\n'
-        '- 单列编码已能唯一标识实体时勿将名称列塞入复合键 `key_columns`（名称保留在 `label_column`）。\n'
-        '- 父子层级关系请明确声明 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`），普通关联声明 `none`；'
-        '资料或表结构支持通用/限定适用范围时明确填写 `applicability`（`global`/`scoped`），'
-        '如文档或共享来源证据明确说明共享编码体系，请规范填写 `identity_scope`、`identity_domain`、`identity_evidence_refs` 与 `identity_explanations`。'
+        '仅处理本单元授权表，按表/主题拆分为小草稿并验证通过即发布（勿把全部表堆入同一份超长草稿，避免反复重写）。'
+        '跨单元一致性：`key_names` 用物理编码列 `lower_snake_case`（多层级列如 `L1..L5` 用去层级业务编码名，禁退化为裸 `code`）；'
+        '单列编码唯一时勿将名称列塞入 `key_columns`；明确填写 `hierarchy_orientation`（`parent_to_child`/`child_to_parent`/`none`）'
+        '与 `applicability`（通用表填 `global`）；有共享编码文档时补充 `identity_scope`/`identity_domain`/`identity_evidence_refs`/`identity_explanations`。'
         + shared_note
     )
     if unit.goal_markdown and unit.goal_markdown.strip():

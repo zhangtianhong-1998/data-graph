@@ -154,7 +154,8 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
     input_capacity = options.max_input_tokens or 1048576
     capacity = input_capacity + options.max_output_tokens
     target = min(options.working_context_tokens or input_capacity, input_capacity)
-    payload_tokens = min(4096, max(512, target // 4))
+    payload_tokens = (min(16384, max(4096, target // 8)) if target > 32768
+                      else min(4096, max(512, target // 4)))
     mcp_config = None
     if mcp_url is not None:
         from urllib.parse import urlsplit
@@ -186,7 +187,7 @@ def profile_patch(config_path: Path, workspace: Path, options: HarnessOptions,
         row("graph-compaction", "compaction-basic", {
             "auto": options.working_context_tokens is not None,
             "thresholdRatio": target / capacity, "headroomTokens": 0,
-            "retainTokens": min(8192, max(1, target // 4)),
+            "retainTokens": min(32768, max(1, target // 4)),
             "maxTokens": min(max(1024, target // 4), 8192, options.max_output_tokens),
             "compactionRetries": options.retries, "maxOverflowRetries": 1}),
         row("graph-session-query", "session-query-sqlite", {

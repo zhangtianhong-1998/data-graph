@@ -22,6 +22,7 @@ from .paths import io_path, resolve_path
 
 FORMAT_VERSION = 1
 DEFAULT_RESULT_TOKENS = 4096
+MAX_RESULT_TOKENS = 16384
 _REF = re.compile(r"result:([0-9a-f]{64})\Z")
 # These small control values must survive projection, including a failed
 # operation's status. Nested coverage uses the same ordering before previews.
@@ -45,8 +46,11 @@ def token_size(value) -> int:
 
 
 def result_token_limit(model) -> int:
-    limits = [DEFAULT_RESULT_TOKENS]
-    for limit in (prompt_token_limit(model), getattr(model, "working_context_tokens", None)):
+    working = getattr(model, "working_context_tokens", None)
+    cap = (min(MAX_RESULT_TOKENS, max(DEFAULT_RESULT_TOKENS, working // 8))
+           if working is not None else DEFAULT_RESULT_TOKENS)
+    limits = [cap]
+    for limit in (prompt_token_limit(model), working):
         if limit is not None:
             limits.append(max(0, limit // 8))
     return min(limits)
