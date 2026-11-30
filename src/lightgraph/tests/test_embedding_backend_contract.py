@@ -195,3 +195,50 @@ def test_server_token_and_batch_limits_apply_before_encoding(monkeypatch):
         assert client.post('/v1/embeddings', headers=headers, json={'input': 'x' * 33000}).status_code == 422
         assert not backend.calls
         assert client.post('/v1/embeddings', headers=headers, json={'input': 'a'}).status_code == 200
+
+
+def test_client_accepts_openai_compatible_gateways_without_index_or_batch_or_dimensions(monkeypatch):
+    # 1) Gateway omitting `index` (e.g. bge-large-zh proxy returning {"data": [{"embedding": [...]}]})
+    monkeypatch.setattr(httpx, 'post', lambda *a, **kw: _response([
+        {'embedding': [3.0, 4.0]},
+        {'embedding': [0.0, 5.0]},
+    ]))
+    embedder = OpenAIEmbedder(base_url='http://localhost/models/v1/embeddings', model='bge-large-zh')
+    vecs = embedder.embed(['hello', 'world'])
+    assert vecs.shape == (2, 2)
+    assert np.allclose(vecs[0], [0.6, 0.8])
+    assert np.allclose(vecs[1], [0.0, 1.0])
+
+    # Mixed indexed / non-indexed entries must still be rejected.
+    monkeypatch.setattr(httpx, 'post', lambda *a, **kw: _response([
+        {'index': 0, 'embedding': [1.0, 0.0]},
+        {'embedding': [0.0, 1.0]},
+    ]))
+    with pytest.raises(LightGraphError, match='embedding_response_invalid'):
+        embedder.embed(['hello', 'world'])
+
+    # 2) Gateway rejecting `dimensions` and list `input` with HTTP 422, returning single-string no-index data.
+    seen_payloads = []
+    def strict_single_string_gateway(_url, **kwargs):
+        payload = kwargs['json']
+        seen_payloads.append(payload)
+        req = httpx.Request('POST', 'http://localhost/models/v1/embeddings')
+        if 'dimensions' in payload or not isinstance(payload.get('input'), str):
+            return httpx.Response(422, json={'detail': 'only string input without dimensions supported'}, request=req)
+        return httpx.Response(200, json={'data': [{'embedding': [1.0, 0.0, 0.0]}]}, request=req)
+
+    monkeypatch.setattr(httpx, 'post', strict_single_string_gateway)
+    single_embedder = OpenAIEmbedder(base_url='http://localhost/models/v1', model='bge-large-zh', dim=3)
+    out = single_embedder.embed(['a', 'b'])
+    assert out.shape == (2, 3)
+    assert single_embedder.dim == 3
+    # Subsequent call remembers both capabilities and avoids failed 422 probe requests.
+    seen_payloads.clear()
+    out2 = single_embedder.embed(['c'])
+    assert out2.shape == (1, 3)
+    assert seen_payloads == [{'model': 'bge-large-zh', 'input': 'c'}]
+
+    # 3) If configured dim does not match server's native dim after omitting `dimensions`, still reject.
+    wrong_dim = OpenAIEmbedder(base_url='http://localhost/models/v1', model='bge-large-zh', dim=5)
+    with pytest.raises(LightGraphError, match='embedding_response_invalid'):
+        wrong_dim.embed(['a'])

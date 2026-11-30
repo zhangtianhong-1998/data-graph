@@ -2904,5 +2904,128 @@ def test_multi_binding_cross_table_alias_candidates_and_same_source_verified_nam
     assert fp_rep['verified_groups'] == 0 and fp_rep['reason'] == 'unverified_access_fingerprint'
 
 
+def test_same_source_verified_names_allows_cross_table_role_and_label_column_differences_with_scope_guard():
+    """Reproduces pattern_101b20e9: cross-table same-source keys with missing/different relation witnesses
+    or different table-local label columns/predicates must verify under same_source_verified_names
+    (including monotonically when a shared Markdown registry is also present), while strict_contract
+    and scope/business-context boundaries remain enforced."""
+    from lightgraph.construction.merger import merge_construction_graphs
+    from lightgraph.construction.overlap_patterns import analyze_overlap_patterns
+    from lightgraph.construction.projection_proposals import verify_projection_proposals
+    from lightgraph.contracts import digest
+    from lightgraph.runtime.config import FusionPolicyConfig, MergePolicyConfig
+    from lightgraph.tests.test_batch_overlap_patterns import unit
+
+    # Two Gauss tables in the same source sharing report_item_code='revenue' ('收入') and 'profit' ('利润').
+    u1 = unit('extract_1', 'report_item', 'metriccode', table='income_adv', role='report_item_by_product')
+    u2 = unit('extract_2', 'report_item', 'metriccode', table='target_region_adv', role='report_item_by_region')
+    for u, label_col, pred, const_props in (
+        (u1, 'metriccnname', {'column': 'metriccode', 'op': 'is_not_null'}, {'source_layer': 'income'}),
+        (u2, 'report_item_cn_name', None, {}),
+    ):
+        g = u['graph']
+        g['definitions']['entities'][0]['key_names'] = ['report_item_code']
+        g['definitions']['entities'][0]['identity_domain'] = '指标编码'
+        for node, (code, label) in zip(g['nodes'], [('revenue', '收入'), ('profit', '利润')], strict=True):
+            node['identity'] = {'report_item_code': code}
+            node['identity_types'] = {'report_item_code': 'text'}
+            node['identity_domain'] = '指标编码'
+            node['label'] = label
+            sup = node['supports'][0]
+            sup['label'] = label
+            sup['observed_label'] = label
+            sup['business_context'] = {'status': 'global', 'dimensions': {}}
+            sup['provenance']['source']['source_id'] = 'gauss_db'
+            sup['provenance']['label_column'] = label_col
+            sup['provenance']['columns'] = ['metriccode', label_col]
+            if pred:
+                sup['provenance']['predicate'] = pred
+            if const_props:
+                sup['provenance']['constant_properties'] = dict(const_props)
+                sup['properties'].update({k: [v] for k, v in const_props.items()})
+        for edge in g['edges']:
+            edge['supports'][0]['business_context'] = {'status': 'global', 'dimensions': {}}
+            edge['supports'][0]['provenance']['source']['source_id'] = 'gauss_db'
+
+    # In unit(), only node 0 ('revenue') has an edge matching the selected role; node 1 ('profit') has NO edge
+    # (so _witnesses returns None -> unverified_relation_role under strict_contract).
+    # Also attach a lookup edge onto u1's node 0 so even node 0 fails _witnesses() (just like the deg-3923 hub!).
+    u1_lookup_edge = deepcopy(u1['graph']['edges'][0])
+    u1_lookup_edge['id'] = 'extract_1_lookup_e'
+    u1_lookup_edge['supports'][0]['provenance']['target_lookup'] = {'table': 'dim_lookup'}
+    u1['graph']['edges'].append(u1_lookup_edge)
+
+    analysis = analyze_overlap_patterns([u1, u2])
+    card = next(
+        p for p in analysis.patterns
+        if p['kind'] == 'entity'
+        and p['basis'] in {'same_logical_keys_across_sources', 'same_typed_keys_and_names_across_sources'}
+        and {m['contributor_id'] for m in p['members']} == {'extract_1', 'extract_2'}
+    )
+    alignment = [
+        {'member_index': i, 'source_index': m['source_indexes'][0], 'role_index': 0}
+        for i, m in enumerate(card['members'])
+    ]
+    decision = {'action': 'propose', 'pattern_id': card['pattern_id'], 'alignment': alignment}
+
+    # 1) Default strict_contract MUST still reject (unverified_relation_role / cross_table_identity_unverified).
+    strict_pol, (strict_rep,) = verify_projection_proposals(MergePolicyConfig(), [u1, u2], [card], [decision])
+    assert strict_rep['verified_groups'] == 0
+    assert not strict_pol.verified_projection_rules
+
+    # 2) same_source_verified_names verifies BOTH 'revenue' and 'profit' despite missing/lookup role witnesses
+    # and different table-local label columns / predicates / constant_properties!
+    ss_base = MergePolicyConfig(
+        cross_table_alignment_mode='same_source_verified_names',
+        fusion_policy=FusionPolicyConfig(),
+    )
+    ss_pol, (ss_rep,) = verify_projection_proposals(ss_base, [u1, u2], [card], [decision])
+    assert ss_rep['verified_groups'] == 2, ss_rep
+    assert ss_rep['verified_groups_by_basis'] == {'same_source_verified_key_names': 2}
+    merged = merge_construction_graphs([u1, u2], merge_policy=ss_pol)
+    assert merged['fusion_diagnostics']['model_verified_projections']['collapsed_nodes'] == 2
+    rev_nodes = [n for n in merged['nodes'] if n['identity'].get('report_item_code') == 'revenue']
+    assert len(rev_nodes) == 1 and len(rev_nodes[0]['supports']) == 2
+
+    # 3) Monotonicity: adding a shared Markdown registry claim (from two distinct per-table docs)
+    # MUST still verify (never stricter than no registry!).
+    from lightgraph.construction.identity_authority import source_address
+    u1_reg, u2_reg = deepcopy(u1), deepcopy(u2)
+    for idx, u in enumerate((u1_reg, u2_reg)):
+        u['graph']['definitions']['entities'][0]['identity_scope'] = 'global'
+        sec = digest('identity_field_section_v1', f'doc_{idx}', 'v1', 'ref_table', 'content')
+        for node in u['graph']['nodes']:
+            sup = node['supports'][0]
+            addr = source_address(sup['provenance']['source'])
+            sup['provenance']['global_identity_authority'] = {
+                'binding': digest('指标编码', addr, sup['provenance']['key_columns']),
+                'key_sections_v1': [sec],
+                'shared_key_sections_v2': [sec],
+                'registry_key_claims_v1': [{
+                    'section': sec, 'issuer': 'markdown_reference_table',
+                    'catalog': '指标', 'version': 'v1', 'key_roles': ['指标编码'],
+                }],
+            }
+    reg_pol, (reg_rep,) = verify_projection_proposals(ss_base, [u1_reg, u2_reg], [card], [decision])
+    assert reg_rep['verified_groups'] == 2, reg_rep
+    assert reg_rep['verified_groups_by_basis'] == {'shared_versioned_registry': 2}
+
+    # 4) Negative guard: mismatched scope_ref MUST still reject as different_source_or_scope!
+    u2_restricted = deepcopy(u2)
+    for node in u2_restricted['graph']['nodes']:
+        node['supports'][0]['scope_ref'] = 'restricted_fin'
+    _, (scope_rep,) = verify_projection_proposals(ss_base, [u1, u2_restricted], [card], [decision])
+    assert scope_rep['verified_groups'] == 0
+    assert scope_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 2}
+
+    # 5) Negative guard: mismatched scoped business_context MUST still reject as different_source_or_scope!
+    u2_scoped = deepcopy(u2)
+    for node in u2_scoped['graph']['nodes']:
+        node['supports'][0]['business_context'] = {'status': 'scoped', 'dimensions': {'bu': 'ebg'}}
+    _, (ctx_rep,) = verify_projection_proposals(ss_base, [u1, u2_scoped], [card], [decision])
+    assert ctx_rep['verified_groups'] == 0
+    assert ctx_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 2}
+
+
 
 

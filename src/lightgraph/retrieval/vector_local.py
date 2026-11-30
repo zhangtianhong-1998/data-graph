@@ -73,24 +73,26 @@ class OpenAIEmbedder:
         self.dim = dim
         self.batch_size = max(1, int(batch_size))
         self.query_instruction = query_instruction.strip()
+        self._omit_dimensions = False
+        self._single_input_only = False
         if not self.base_url or not self.model:
             raise LightGraphError('embedding_endpoint_required')
 
     def _endpoint(self) -> str:
         return self.base_url if self.base_url.endswith('/embeddings') else f'{self.base_url}/embeddings'
 
-    def _embed_batch(self, batch: list[str]) -> np.ndarray:
-        import httpx
-        payload: dict = {'model': self.model, 'input': batch}
-        if self.configured_dim is not None:
-            payload['dimensions'] = self.configured_dim
+    def _headers(self) -> dict[str, str]:
         headers = {'Content-Type': 'application/json'}
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
+        return headers
+
+    def _post_json(self, payload: dict) -> dict:
+        import httpx
         try:
             resp = httpx.post(
                 self._endpoint(),
-                headers=headers,
+                headers=self._headers(),
                 json=payload,
                 timeout=self.timeout_seconds,
                 # macOS can supply an OS-level HTTP proxy even with no proxy
@@ -98,22 +100,34 @@ class OpenAIEmbedder:
                 trust_env=not _is_loopback(self.base_url),
             )
             resp.raise_for_status()
-            body = resp.json()
+            return resp.json()
         except httpx.TimeoutException:
             raise LightGraphError('embedding_timeout') from None
+        except httpx.HTTPStatusError:
+            raise
         except httpx.HTTPError:
             raise LightGraphError('embedding_service_unavailable') from None
         except Exception:
             raise LightGraphError('embedding_response_invalid') from None
+
+    def _parse_vectors(self, body: dict, expected_count: int) -> np.ndarray:
         try:
             raw_data = body['data']
-            if not isinstance(raw_data, list):
+            if not isinstance(raw_data, list) or len(raw_data) != expected_count:
                 raise ValueError
-            data = sorted(raw_data, key=lambda item: item['index'])
-            if [item['index'] for item in data] != list(range(len(batch))):
+            if not all(isinstance(item, dict) for item in raw_data):
+                raise ValueError
+            has_index = ['index' in item for item in raw_data]
+            if all(has_index):
+                data = sorted(raw_data, key=lambda item: item['index'])
+                if [item['index'] for item in data] != list(range(expected_count)):
+                    raise ValueError
+            elif not any(has_index):
+                data = raw_data
+            else:
                 raise ValueError
             arr = np.asarray([item['embedding'] for item in data], dtype=np.float32)
-            if arr.ndim != 2 or arr.shape[0] != len(batch) or arr.shape[1] <= 0:
+            if arr.ndim != 2 or arr.shape[0] != expected_count or arr.shape[1] <= 0:
                 raise ValueError
             if self.dim is not None and arr.shape[1] != self.dim:
                 raise ValueError
@@ -128,6 +142,63 @@ class OpenAIEmbedder:
             raise LightGraphError('embedding_response_invalid') from None
         self.dim = int(arr.shape[1])
         return (arr / norms).astype(np.float32)
+
+    def _embed_single_items(self, batch: list[str], *, include_dimensions: bool) -> np.ndarray:
+        import httpx
+        rows = []
+        for text in batch:
+            payload: dict = {'model': self.model, 'input': text}
+            if include_dimensions and self.configured_dim is not None:
+                payload['dimensions'] = self.configured_dim
+            try:
+                body = self._post_json(payload)
+            except httpx.HTTPStatusError:
+                raise LightGraphError('embedding_service_unavailable') from None
+            rows.append(self._parse_vectors(body, 1))
+        return rows[0] if len(rows) == 1 else np.vstack(rows)
+
+    def _embed_batch(self, batch: list[str]) -> np.ndarray:
+        import httpx
+        include_dimensions = self.configured_dim is not None and not self._omit_dimensions
+        if self._single_input_only:
+            return self._embed_single_items(batch, include_dimensions=include_dimensions)
+        payload: dict = {'model': self.model, 'input': batch}
+        if include_dimensions:
+            payload['dimensions'] = self.configured_dim
+        try:
+            body = self._post_json(payload)
+            return self._parse_vectors(body, len(batch))
+        except httpx.HTTPStatusError as exc:
+            if exc.response is None or exc.response.status_code not in {400, 422}:
+                raise LightGraphError('embedding_service_unavailable') from None
+            # Some OpenAI-like gateways (e.g. fixed-dimension bge-large-zh wrappers)
+            # reject the optional `dimensions` key or require `input` to be a single string.
+            if include_dimensions:
+                retry_payload = {'model': self.model, 'input': batch}
+                try:
+                    retry_body = self._post_json(retry_payload)
+                except httpx.HTTPStatusError as retry_exc:
+                    if retry_exc.response is None or retry_exc.response.status_code not in {400, 422}:
+                        raise LightGraphError('embedding_service_unavailable') from None
+                else:
+                    vectors = self._parse_vectors(retry_body, len(batch))
+                    self._omit_dimensions = True
+                    return vectors
+                try:
+                    vectors = self._embed_single_items(batch, include_dimensions=True)
+                except LightGraphError as single_exc:
+                    if single_exc.code != 'embedding_service_unavailable':
+                        raise
+                else:
+                    self._single_input_only = True
+                    return vectors
+                vectors = self._embed_single_items(batch, include_dimensions=False)
+                self._single_input_only = True
+                self._omit_dimensions = True
+                return vectors
+            vectors = self._embed_single_items(batch, include_dimensions=False)
+            self._single_input_only = True
+            return vectors
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
         items = [str(t) for t in texts]

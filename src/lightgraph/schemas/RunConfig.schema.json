@@ -544,6 +544,27 @@
           "title": "Emit Alignment Candidates",
           "type": "boolean"
         },
+        "relation_fusion_mode": {
+          "default": "preserve",
+          "description": "Controls whether verified equivalent relations between already-merged endpoints are coalesced into one canonical relation while preserving all supports, scopes, and endpoint origins.",
+          "enum": [
+            "preserve",
+            "coalesce_verified_hierarchy",
+            "coalesce_verified"
+          ],
+          "title": "Relation Fusion Mode",
+          "type": "string"
+        },
+        "cross_table_alignment_mode": {
+          "default": "strict_contract",
+          "description": "Controls whether model-proposed cross-table alignments require a shared document/registry contract ('strict_contract') or may also verify high-precision verbatim code+name agreement across tables of the same source_id ('same_source_verified_names').",
+          "enum": [
+            "strict_contract",
+            "same_source_verified_names"
+          ],
+          "title": "Cross Table Alignment Mode",
+          "type": "string"
+        },
         "fusion_policy": {
           "anyOf": [
             {

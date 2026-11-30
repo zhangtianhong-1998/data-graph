@@ -12,7 +12,7 @@ import tempfile
 import time
 import numpy as np
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from uuid import uuid4
 
 from lightgraph.source_values import original_key_types, scalar_kind
@@ -219,25 +219,299 @@ def index_matches_embedder(manifest, embedder):
     return manifest['embedder'] == embedder_fingerprint(embedder)
 
 
-def _embed_cards(embedder, texts, progress):
-    if progress is None or not texts:
-        return embedder.embed(texts)
+class _EmbeddingCheckpoint:
+    """Crash-safe per-batch vector cache surviving OOM/timeout/restart until index publication."""
+
+    def __init__(self, root: Path, model_tag: str):
+        from lightgraph.construction.paths import io_path
+        self.dir = io_path(root / 'embedding_checkpoints')
+        if self.dir.is_symlink():
+            raise LightGraphError('workspace_path_invalid')
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.model_tag = model_tag
+        self.path = io_path(self.dir / f'{model_tag[:32]}.sqlite')
+        if self.path.is_symlink():
+            raise LightGraphError('workspace_path_invalid')
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), isolation_level=None, timeout=30)
+        conn.execute('PRAGMA journal_mode=DELETE')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        return conn
+
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS checkpoint_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS embedded_cards (
+                text_hash TEXT PRIMARY KEY,
+                dim INTEGER NOT NULL,
+                vector BLOB NOT NULL
+            );
+            """
+        )
+
+    def reset(self, dim: int | None = None) -> None:
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        with closing(self._connect()) as conn:
+            self._init_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                conn.execute('DELETE FROM embedded_cards')
+                conn.execute('INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES (?, ?)',
+                             ('fingerprint', self.model_tag))
+                if dim is not None:
+                    conn.execute('INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES (?, ?)',
+                                 ('dim', str(int(dim))))
+                else:
+                    conn.execute('DELETE FROM checkpoint_meta WHERE key = ?', ('dim',))
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def load(self, text_hashes: Sequence[str], *, expected_dim: int | None = None) -> tuple[dict[str, np.ndarray], int | None]:
+        if not self.path.exists():
+            return {}, None
+        try:
+            with closing(self._connect()) as conn:
+                self._init_schema(conn)
+                meta = dict(conn.execute('SELECT key, value FROM checkpoint_meta').fetchall())
+                if meta.get('fingerprint') != self.model_tag:
+                    return {}, None
+                cached_dim = int(meta['dim']) if meta.get('dim') and meta['dim'].isdigit() else None
+                if expected_dim is not None and cached_dim is not None and cached_dim != expected_dim:
+                    return {}, None
+                found: dict[str, np.ndarray] = {}
+                unique_hashes = list(dict.fromkeys(text_hashes))
+                for start in range(0, len(unique_hashes), 500):
+                    chunk = unique_hashes[start:start + 500]
+                    ph = ','.join('?' for _ in chunk)
+                    rows = conn.execute(
+                        f'SELECT text_hash, dim, vector FROM embedded_cards WHERE text_hash IN ({ph})',
+                        chunk,
+                    ).fetchall()
+                    for h, dim, blob in rows:
+                        if not isinstance(dim, int) or dim <= 0 or not isinstance(blob, (bytes, bytearray)):
+                            continue
+                        if expected_dim is not None and dim != expected_dim:
+                            continue
+                        if cached_dim is not None and dim != cached_dim:
+                            continue
+                        if len(blob) != dim * 4:
+                            continue
+                        vec = np.frombuffer(blob, dtype=np.float32).copy()
+                        if vec.shape == (dim,) and np.isfinite(vec).all():
+                            if cached_dim is None:
+                                cached_dim = dim
+                            found[h] = vec
+                return found, cached_dim
+        except (sqlite3.Error, ValueError, OSError):
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {}, None
+
+    def save_batch(self, items: Sequence[tuple[str, np.ndarray]], dim: int) -> None:
+        if not items:
+            return
+        with closing(self._connect()) as conn:
+            self._init_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                conn.execute('INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES (?, ?)',
+                             ('fingerprint', self.model_tag))
+                conn.execute('INSERT OR REPLACE INTO checkpoint_meta (key, value) VALUES (?, ?)',
+                             ('dim', str(int(dim))))
+                conn.executemany(
+                    'INSERT OR REPLACE INTO embedded_cards (text_hash, dim, vector) VALUES (?, ?, ?)',
+                    [(h, int(dim), np.asarray(vec, dtype=np.float32).tobytes()) for h, vec in items],
+                )
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def cleanup_after_publish(self) -> None:
+        for candidate in (self.path, *(p for p in self.dir.glob('*.sqlite') if not p.is_symlink())):
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
+def _load_previous_build_vectors(
+    root: Path,
+    *,
+    model_tag: str,
+    gen_token: str,
+    needed_texts: dict[str, int],
+    expected_dim: int | None,
+) -> tuple[dict[str, np.ndarray], int | None]:
+    """Reuse unchanged card vectors from the previous published build when only the graph changed.
+
+    Same-generation manual rebuilds intentionally bypass this cache so an in-place model/weight
+    update behind the same endpoint always produces fresh vectors.
+    """
+    lease = None
+    try:
+        prev_path, prev_manifest, lease = pin_active_index(root)
+    except LightGraphError:
+        return {}, None
+    try:
+        if (prev_manifest.get('embedder') != model_tag
+                or prev_manifest.get('generation') == gen_token
+                or prev_manifest.get('format') != 6
+                or prev_manifest.get('embedder_provider') in {None, 'none', 'local_hash'}):
+            return {}, None
+        prev_dim = int(prev_manifest.get('vector_dim') or 0)
+        if prev_dim <= 0 or (expected_dim is not None and prev_dim != expected_dim):
+            return {}, None
+        vec_file = prev_path / 'vectors' / 'vectors.npy'
+        meta_file = prev_path / 'vectors' / 'vectors_meta.sqlite'
+        if not vec_file.is_file() or not meta_file.is_file():
+            return {}, None
+        matrix = np.load(str(vec_file), mmap_mode='r')
+        try:
+            if matrix.ndim != 2 or matrix.shape[1] != prev_dim:
+                return {}, None
+            reused: dict[str, np.ndarray] = {}
+            with closing(_sqlite_connect_existing(meta_file, mode='ro')) as conn:
+                for row_idx, card_text in conn.execute('SELECT row_idx, card_text FROM vec_items'):
+                    if card_text not in needed_texts:
+                        continue
+                    text_hash = digest('embedding-card-v1', card_text)
+                    if text_hash in reused:
+                        continue
+                    if 0 <= row_idx < matrix.shape[0]:
+                        vec = np.array(matrix[row_idx], dtype=np.float32, copy=True)
+                        if vec.shape == (prev_dim,) and np.isfinite(vec).all():
+                            reused[text_hash] = vec
+                            if len(reused) == len(needed_texts):
+                                break
+            return reused, (prev_dim if reused else None)
+        finally:
+            del matrix
+    except (OSError, sqlite3.Error, ValueError):
+        return {}, None
+    finally:
+        if lease is not None:
+            try:
+                lease.close()
+            except sqlite3.Error:
+                pass
+
+
+def _embed_cards(
+    embedder,
+    texts: Sequence[str],
+    progress,
+    *,
+    checkpoint: _EmbeddingCheckpoint | None = None,
+    reused_by_hash: dict[str, np.ndarray] | None = None,
+    reused_dim: int | None = None,
+) -> tuple[np.ndarray, int, bool]:
+    if not texts:
+        return np.zeros((0, int(getattr(embedder, 'dim', 0) or 0)), dtype=np.float32), 0, False
     total = len(texts)
-    batch_size = getattr(embedder, 'batch_size', 128)
-    matrix = None
-    progress('embedding', 0, total)
-    for start in range(0, total, batch_size):
-        end = min(start + batch_size, total)
-        batch = embedder.embed(texts[start:end])
-        if batch.ndim != 2 or len(batch) != end - start:
-            raise ValueError('vector_count_mismatch')
+    batch_size = max(1, int(getattr(embedder, 'batch_size', 128)))
+    configured_dim = getattr(embedder, 'configured_dim', None)
+    text_hashes = [digest('embedding-card-v1', text) for text in texts]
+
+    cached: dict[int, np.ndarray] = {}
+    cached_dim: int | None = None
+    resumed_from_checkpoint = False
+    if checkpoint is not None:
+        ckpt_map, ckpt_dim = checkpoint.load(text_hashes, expected_dim=configured_dim)
+        if ckpt_map:
+            cached_dim = ckpt_dim
+            for idx, h in enumerate(text_hashes):
+                vec = ckpt_map.get(h)
+                if vec is not None:
+                    cached[idx] = vec
+            resumed_from_checkpoint = bool(cached)
+    if reused_by_hash and reused_dim is not None and (cached_dim is None or cached_dim == reused_dim):
+        for idx, h in enumerate(text_hashes):
+            if idx not in cached and h in reused_by_hash:
+                cached[idx] = reused_by_hash[h]
+        if cached and cached_dim is None:
+            cached_dim = reused_dim
+
+    reused_count = len(cached)
+    matrix: np.ndarray | None = None
+    if cached and cached_dim is not None:
+        matrix = np.empty((total, cached_dim), dtype=np.float32)
+        for idx, vec in cached.items():
+            matrix[idx] = vec
+
+    missing_indices = [idx for idx in range(total) if idx not in cached]
+    done = len(cached)
+    if progress is not None:
+        progress('embedding', done, total)
+
+    if not missing_indices:
         if matrix is None:
-            matrix = np.empty((total, batch.shape[1]), dtype=batch.dtype)
-        if matrix.shape[1] != batch.shape[1]:
+            return np.zeros((0, int(getattr(embedder, 'dim', 0) or 0)), dtype=np.float32), 0, False
+        if getattr(embedder, 'dim', None) is None and cached_dim is not None:
+            embedder.dim = cached_dim
+        return matrix, reused_count, resumed_from_checkpoint
+
+    committed_new = False
+    pending = list(missing_indices)
+    cursor = 0
+    while cursor < len(pending):
+        chunk = pending[cursor:cursor + batch_size]
+        batch = embedder.embed([texts[i] for i in chunk])
+        if batch.ndim != 2 or len(batch) != len(chunk):
+            raise ValueError('vector_count_mismatch')
+        live_dim = int(batch.shape[1])
+        if matrix is None:
+            matrix = np.empty((total, live_dim), dtype=batch.dtype)
+            cached_dim = live_dim
+        elif matrix.shape[1] != live_dim:
+            if not committed_new and reused_count > 0:
+                # The model behind the endpoint changed dimension since the cached/interrupted run.
+                # Discard stale cached vectors and rebuild cleanly at the live dimension.
+                reused_count = 0
+                resumed_from_checkpoint = False
+                cached.clear()
+                if checkpoint is not None:
+                    checkpoint.reset(dim=live_dim)
+                matrix = np.empty((total, live_dim), dtype=batch.dtype)
+                cached_dim = live_dim
+                chunk_set = set(chunk)
+                for j, idx in enumerate(chunk):
+                    matrix[idx] = batch[j]
+                if checkpoint is not None:
+                    checkpoint.save_batch([(text_hashes[idx], batch[j]) for j, idx in enumerate(chunk)], live_dim)
+                committed_new = True
+                pending = [idx for idx in range(total) if idx not in chunk_set]
+                cursor = 0
+                done = len(chunk)
+                if progress is not None:
+                    progress('embedding', done, total)
+                continue
             raise ValueError('vector_dimension_mismatch')
-        matrix[start:end] = batch
-        progress('embedding', end, total)
-    return matrix
+
+        for j, idx in enumerate(chunk):
+            matrix[idx] = batch[j]
+        if checkpoint is not None:
+            checkpoint.save_batch([(text_hashes[idx], batch[j]) for j, idx in enumerate(chunk)], live_dim)
+        committed_new = True
+        cursor += len(chunk)
+        done += len(chunk)
+        if progress is not None:
+            progress('embedding', done, total)
+
+    assert matrix is not None
+    return matrix, reused_count, resumed_from_checkpoint
 
 
 def sync_graph_to_retrieval(
@@ -430,6 +704,9 @@ def sync_graph_to_retrieval(
                             type_definitions=indexed_definitions(graph, scope_views, node_rows, edge_rows))
         resolved_dim = 0
         unique_texts = 0
+        reused_cached_vectors = 0
+        resumed_from_checkpoint = False
+        checkpoint = _EmbeddingCheckpoint(root, model_tag) if embedder is not None else None
         if embedder is not None:
             vec_store = LocalNumpyVectorStore(staging / 'vectors')
             # Identical names and descriptions often recur across support slices.
@@ -441,7 +718,21 @@ def sync_graph_to_retrieval(
                 if content not in positions:
                     positions[content] = len(positions)
                 row_positions.append(positions[content])
-            vectors = _embed_cards(embedder, list(positions), progress)
+            reused_by_hash, reused_dim = _load_previous_build_vectors(
+                root,
+                model_tag=model_tag,
+                gen_token=gen_token,
+                needed_texts=positions,
+                expected_dim=getattr(embedder, 'configured_dim', None),
+            )
+            vectors, reused_cached_vectors, resumed_from_checkpoint = _embed_cards(
+                embedder,
+                list(positions),
+                progress,
+                checkpoint=checkpoint,
+                reused_by_hash=reused_by_hash,
+                reused_dim=reused_dim,
+            )
             if vectors.ndim != 2 or vectors.shape[0] != len(positions):
                 raise ValueError('vector_count_mismatch')
             if len(positions) != len(vector_items):
@@ -477,6 +768,8 @@ def sync_graph_to_retrieval(
             'synced_at': synced_at,
         }
         _publish_index(root, staging, manifest)
+        if checkpoint is not None:
+            checkpoint.cleanup_after_publish()
     finally:
         if staging.exists():
             # Cleanup must not replace the original publication error if the
@@ -495,6 +788,8 @@ def sync_graph_to_retrieval(
         'vector_cards': len(scope_views) if embedder is not None else 0,
         'vector_rows': len(vector_items),
         'vector_dim': resolved_dim,
+        'reused_cached_vectors': reused_cached_vectors,
+        'resumed_from_checkpoint': resumed_from_checkpoint,
         'embedder_model': embedder_model,
         'embedder_provider': embedder_provider,
         'synced_at': synced_at,

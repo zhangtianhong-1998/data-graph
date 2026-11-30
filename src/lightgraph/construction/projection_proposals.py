@@ -576,16 +576,26 @@ def _observation(node, definition, binding, index, own, *, layouts=None):
         result.reason = 'conflicting_or_unbound_columns'
         return result
     signature, result.attributes = physical
-    result.same_source_boundary = (signature[-1], canonical(ic.get('dimensions') or {}), ic.get('status') == 'scoped')
+    support_scopes = tuple(sorted({
+        canonical([
+            s['scope_ref'],
+            sorted(s.get('required_scope_refs', [])),
+            business_context_identity(s)['status'] == 'scoped',
+            canonical(business_context_identity(s).get('dimensions') or {}),
+        ])
+        for s in own
+    }))
+    result.same_source_boundary = (
+        support_scopes,
+        ic.get('status') == 'scoped',
+        canonical(ic.get('dimensions') or {}),
+    )
     result.boundaries = (signature[-1], canonical(node.get('identity_context')),
                          tuple(sorted({_conditions(s) for s in own})))
     result.cross_table_boundaries = (signature[-1], canonical(node.get('identity_context')),
                                      tuple(sorted({_conditions(s, include_row_witness=False) for s in own})))
     result.roles = _witnesses(node, binding, index,
                               compare_shared_identity=bool(result.sections or result.registries), layouts=layouts)
-    if not result.roles:
-        result.reason = 'unverified_relation_role'
-        return result
     result.ancestors, result.semantic_ancestors, result.hierarchy_ancestors, result.ancestor_items = _upstream_context(
         node, index, layouts=layouts)
     if result.ancestors is None:
@@ -671,7 +681,10 @@ def _contracts_compatible(members, physical, registry, *, same_source_names=Fals
 
 def _compare_observations(members, physical, *, independent_grants=False, same_source_names=False, equal_access=False):
     if reason := next((m.reason for m in members if m.reason), None):
-        return reason, None
+        if not (reason == 'unverified_ancestor_context' and not same_source_names and any(m.roles is None for m in members)):
+            return reason, None
+    if not same_source_names and any(m.roles is None for m in members):
+        return 'unverified_relation_role', None
     registry = bool(set.intersection(*(m.registries for m in members)))
     common_identity = registry or bool(set.intersection(*(m.sections for m in members)))
     cross_table_verified = common_identity or same_source_names
@@ -682,7 +695,7 @@ def _compare_observations(members, physical, *, independent_grants=False, same_s
     if not _contracts_compatible(members, physical, registry, same_source_names=same_source_names):
         return 'incompatible_identity_contract', None
     boundaries = [
-        m.same_source_boundary if (separate_observations and same_source_names and not common_identity)
+        m.same_source_boundary if (separate_observations and same_source_names)
         else m.identity_boundary if separate_observations
         else (m.cross_table_boundaries if (not physical and cross_table_verified) else m.boundaries)
         for m in members
@@ -825,7 +838,7 @@ def _verify(pid, bindings, data, blocked, *, cross_table_mode='strict_contract')
         checked_grants = not any(grant_issues)
         shared_section = bool(set.intersection(*(m.sections for m in members)))
         shared_registry = bool(set.intersection(*(m.registries for m in members)))
-        use_same_source = same_source_names_ok and not (shared_section or shared_registry)
+        use_same_source = same_source_names_ok
         mismatch, basis = _compare_observations(
             members, physical, independent_grants=checked_grants,
             same_source_names=use_same_source, equal_access=equal_access,
