@@ -239,4 +239,11 @@ def agent_context(answer, *, version=None, sources=()):
                     'description': definition['description'][:384], 'projection': 'excerpt', 'example_binding': binding})
     for passage in partial.get('passages', []):
         add('source_passages', _fields(passage, ('excerpt', 'node_id', 'edge_id', 'field', 'property', 'observation_id', 'source_tables', 'evidence_refs')))
+    if answer.get('subgraph'):
+        context['subgraph'] = _fields(answer['subgraph'], (
+            'status', 'connectivity', 'connected_slots', 'unconnected_slots',
+            'query_modifiers', 'requested_kinds', 'pruned',
+        ))
+    if answer.get('related_tables'):
+        context['related_tables'] = answer['related_tables'][:16]
     return context

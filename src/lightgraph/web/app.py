@@ -1158,12 +1158,12 @@ def create_app(workspace_root: str|Path|None=None, *, frontend_dir: str|Path|Non
     async def query_retrieval(pid: str, data: RetrieveSubgraphRequest, sql_preview: bool = False, version: str | None = None,
                               x_workbench_session: str | None = Depends(project_session)):
         from .construction_graph import project_retriever
-        if sql_preview and data.mode != 'auto':
+        if sql_preview and data.mode not in {'auto', 'subgraph'}:
             raise LightGraphError('sql_preview_requires_question')
         def read(_workspace, _pid, *, config):
             emb_key = resolve_api_key(pid, x_workbench_session, config)
             model_key = None
-            if ((sql_preview or data.mode in {'auto', 'dimensional', 'traverse'} and not data.conditions and not data.seed_ids)
+            if ((sql_preview or data.mode in {'auto', 'subgraph', 'dimensional', 'traverse'} and not data.conditions and not data.seed_ids)
                     and config.resolved_model.mode in {'in_environment', 'approved_external'}):
                 model_key = resolve_api_key(pid, x_workbench_session, config, model=True)
             retriever, _ = project_retriever(config, embedding_api_key=emb_key, model_api_key=model_key,
@@ -1181,7 +1181,7 @@ def create_app(workspace_root: str|Path|None=None, *, frontend_dir: str|Path|Non
                 answer['version_id'] = retriever.version_id
             if entry:
                 graph_history._authorize_entry(workspace, entry, config)
-            if data.mode == 'auto':
+            if data.mode in {'auto', 'subgraph'}:
                 from lightgraph.retrieval.agent_context import agent_context
                 context = agent_context(answer, version=getattr(retriever, 'version_id', None), sources=config.sources)
                 answer['agent_context'] = context

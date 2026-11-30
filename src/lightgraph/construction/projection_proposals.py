@@ -755,10 +755,38 @@ _SAME_SOURCE_MIN_DISTINCT_LABELS = 2
 _SAME_SOURCE_MIN_NAME_AGREEMENT = 0.85
 
 
-def _same_source_name_precision_ok(shared, tables):
+def _single_key_schema_aligned(matched_key, matched_label, bindings, data):
+    """Strict gate for a 1-key cross-table overlap inside one source_id: identical entity type,
+    key columns, key names, compatible identity domain, non-trivial semantic text key, and clean label."""
+    if not bindings or data is None or len(bindings) < 2:
+        return False
+    if len({b.entity_type for b in bindings}) != 1 or len({b.key_columns for b in bindings}) != 1:
+        return False
+    if not isinstance(matched_label, str) or len(matched_label.strip()) < 2:
+        return False
+    defs = [data.index(b.contributor_id)[3].get(b.entity_type, {}) for b in bindings]
+    key_names = {tuple(d.get('key_names') or ()) for d in defs}
+    if len(key_names) != 1 or not next(iter(key_names)):
+        return False
+    domains = {d.get('identity_domain') for d in defs if d.get('identity_domain')}
+    if len(domains) > 1:
+        return False
+    # Reject numeric / single-char / trivial flag codes (e.g. '1', '01', 'Y').
+    has_semantic_text_key = any(
+        kind == 'text'
+        and isinstance(value, str)
+        and len(value.strip()) >= 3
+        and any(ch.isalpha() for ch in value)
+        for kind, value in matched_key
+    )
+    return has_semantic_text_key
+
+
+def _same_source_name_precision_ok(shared, tables, bindings=None, data=None):
     """Require high-precision verbatim code+name agreement across the overlapping key population."""
     matched = conflicting = 0
     distinct_labels = set()
+    matched_keys = []
     for key in shared:
         entries = [table[key] for table in tables]
         if any(len(peers) != 1 for peers in entries):
@@ -772,13 +800,19 @@ def _same_source_name_precision_ok(shared, tables):
         if all(m.label == members[0].label for m in members):
             matched += 1
             distinct_labels.add(members[0].label)
+            matched_keys.append((key, members[0].label))
         else:
             conflicting += 1
     total = matched + conflicting
-    return (matched >= _SAME_SOURCE_MIN_MATCHED_KEYS
+    if (matched >= _SAME_SOURCE_MIN_MATCHED_KEYS
             and len(distinct_labels) >= _SAME_SOURCE_MIN_DISTINCT_LABELS
             and total > 0
-            and (matched / total) >= _SAME_SOURCE_MIN_NAME_AGREEMENT)
+            and (matched / total) >= _SAME_SOURCE_MIN_NAME_AGREEMENT):
+        return True
+    if (matched == 1 and conflicting == 0 and len(shared) == 1 and len(distinct_labels) == 1
+            and _single_key_schema_aligned(matched_keys[0][0], matched_keys[0][1], bindings, data)):
+        return True
+    return False
 
 
 def _verify(pid, bindings, data, blocked, *, cross_table_mode='strict_contract'):
@@ -821,7 +855,7 @@ def _verify(pid, bindings, data, blocked, *, cross_table_mode='strict_contract')
         not physical and not different_axes
         and cross_table_mode == 'same_source_verified_names'
         and len({p.source_id for p in bindings}) == 1
-        and _same_source_name_precision_ok(shared, tables)
+        and _same_source_name_precision_ok(shared, tables, bindings=bindings, data=data)
     )
     groups = {}
     for key in shared:

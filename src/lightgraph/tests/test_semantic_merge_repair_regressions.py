@@ -3027,5 +3027,127 @@ def test_same_source_verified_names_allows_cross_table_role_and_label_column_dif
     assert ctx_rep['rejected_keys_by_reason'] == {'different_source_or_scope': 2}
 
 
+def test_mixed_source_overlap_card_splits_per_source_and_verifies_single_key_schema_aligned_revenue():
+    """When one entity family mixes workbook (Sheet1) and warehouse (Gauss) bindings in the same
+    same_logical_keys_across_sources card, analyze_overlap_patterns MUST ALSO emit a focused
+    per-source cross-table card for the warehouse bindings so Sheet1 cannot starve Gauss alignment.
+    And under same_source_verified_names, a single-key overlap ('revenue'/'收入') with identical
+    entity_type, key_columns, key_names, source_id and non-trivial text key verifies cleanly while
+    numeric/mismatched-column single-key collisions remain rejected."""
+    from lightgraph.construction.merger import merge_construction_graphs
+    from lightgraph.construction.overlap_patterns import analyze_overlap_patterns
+    from lightgraph.construction.projection_proposals import verify_projection_proposals
+    from lightgraph.runtime.config import FusionPolicyConfig, MergePolicyConfig
+    from lightgraph.tests.test_batch_overlap_patterns import unit
+
+    def _add_sheet_node(u, node_id, code, label):
+        base_node = deepcopy(u['graph']['nodes'][0])
+        base_node['id'] = node_id
+        base_node['identity'] = {'report_item_code': code}
+        base_node['identity_types'] = {'report_item_code': 'text'}
+        base_node['label'] = label
+        sup = base_node['supports'][0]
+        sup['label'] = label
+        sup['observed_label'] = label
+        sup['provenance']['source'] = {'source_id': 'excel_wb', 'schema': 'public', 'table': 'Sheet1'}
+        sup['provenance']['key_columns'] = ['REPORT_ITEM_L1']
+        sup['provenance']['label_column'] = 'REPORT_ITEM_CN'
+        sup['provenance']['columns'] = ['REPORT_ITEM_L1', 'REPORT_ITEM_CN']
+        u['graph']['nodes'].append(base_node)
+
+    # extract_1 has Gauss income_adv ('revenue'/'收入', 'order'/'订货') + Sheet1 ('GRP_PL01'/'营业收入')
+    # extract_2 has Gauss target_region_adv ('revenue'/'收入', 'booking'/'订货') + Sheet1 ('GRP_PL01'/'营业收入')
+    u1 = unit('extract_1', 'report_item', 'metriccode', table='income_adv', role='report_item_by_product')
+    u2 = unit('extract_2', 'report_item', 'metriccode', table='target_region_adv', role='report_item_by_region')
+    for u, rows, label_col in (
+        (u1, [('revenue', '收入'), ('order', '订货')], 'metriccnname'),
+        (u2, [('revenue', '收入'), ('booking', '订货')], 'report_item_cn_name'),
+    ):
+        g = u['graph']
+        g['definitions']['entities'][0]['key_names'] = ['report_item_code']
+        g['definitions']['entities'][0]['identity_domain'] = '指标编码'
+        for node, (code, label) in zip(g['nodes'], rows, strict=True):
+            node['identity'] = {'report_item_code': code}
+            node['identity_types'] = {'report_item_code': 'text'}
+            node['identity_domain'] = '指标编码'
+            node['label'] = label
+            sup = node['supports'][0]
+            sup['label'] = label
+            sup['observed_label'] = label
+            sup['business_context'] = {'status': 'global', 'dimensions': {}}
+            sup['provenance']['source']['source_id'] = 'gauss_db'
+            sup['provenance']['label_column'] = label_col
+            sup['provenance']['columns'] = ['metriccode', label_col]
+        for edge in g['edges']:
+            edge['supports'][0]['business_context'] = {'status': 'global', 'dimensions': {}}
+            edge['supports'][0]['provenance']['source']['source_id'] = 'gauss_db'
+        _add_sheet_node(u, f"{u['contributor_id']}_sheet_1", 'GRP_PL01', '营业收入')
+
+    analysis = analyze_overlap_patterns([u1, u2])
+    # Original mixed logical card still emitted, PLUS focused Gauss-only cross-table split card!
+    logical_cards = [
+        p for p in analysis.patterns
+        if p['kind'] == 'entity' and p['basis'] == 'same_logical_keys_across_sources'
+    ]
+    assert len(logical_cards) == 1
+    gauss_cards = [
+        p for p in analysis.patterns
+        if p['kind'] == 'entity'
+        and p['basis'] == 'same_typed_keys_and_names_across_sources'
+        and {s['source_id'] for s in p['sources']} == {'gauss_db'}
+    ]
+    assert len(gauss_cards) == 1, analysis.patterns
+    gauss_card = gauss_cards[0]
+    assert gauss_card['overlapping_keys'] == 1
+    assert {s['table'] for s in gauss_card['sources']} == {'income_adv', 'target_region_adv'}
+
+    alignment = [
+        {'member_index': i, 'source_index': m['source_indexes'][0], 'role_index': 0}
+        for i, m in enumerate(gauss_card['members'])
+    ]
+    decision = {'action': 'propose', 'pattern_id': gauss_card['pattern_id'], 'alignment': alignment}
+
+    # 1) strict_contract still rejects cross-table without shared registry.
+    strict_pol, (strict_rep,) = verify_projection_proposals(MergePolicyConfig(), [u1, u2], [gauss_card], [decision])
+    assert strict_rep['verified_groups'] == 0
+    assert not strict_pol.verified_projection_rules
+
+    # 2) same_source_verified_names verifies single-key 'revenue'/'收入' cleanly and merges into 1 node,
+    #    while 'order' vs 'booking' (different identity codes!) remain separate.
+    ss_base = MergePolicyConfig(
+        cross_table_alignment_mode='same_source_verified_names',
+        fusion_policy=FusionPolicyConfig(),
+    )
+    ss_pol, (ss_rep,) = verify_projection_proposals(ss_base, [u1, u2], [gauss_card], [decision])
+    assert ss_rep['verified_groups'] == 1, ss_rep
+    assert ss_rep['verified_groups_by_basis'] == {'same_source_verified_key_names': 1}
+    merged = merge_construction_graphs([u1, u2], merge_policy=ss_pol)
+    rev_nodes = [n for n in merged['nodes'] if n['identity'].get('report_item_code') == 'revenue']
+    assert len(rev_nodes) == 1 and len(rev_nodes[0]['supports']) == 2
+    assert len([n for n in merged['nodes'] if n['identity'].get('report_item_code') in {'order', 'booking'}]) == 2
+
+    # 3) Negative guard: numeric-only single key ('01') MUST NOT pass single-key gate!
+    u1_num, u2_num = deepcopy(u1), deepcopy(u2)
+    for u in (u1_num, u2_num):
+        u['graph']['nodes'][0]['identity'] = {'report_item_code': '01'}
+    num_analysis = analyze_overlap_patterns([u1_num, u2_num])
+    num_card = next(
+        p for p in num_analysis.patterns
+        if p['kind'] == 'entity'
+        and p['basis'] == 'same_typed_keys_and_names_across_sources'
+        and {s['source_id'] for s in p['sources']} == {'gauss_db'}
+    )
+    num_align = [
+        {'member_index': i, 'source_index': m['source_indexes'][0], 'role_index': 0}
+        for i, m in enumerate(num_card['members'])
+    ]
+    _, (num_rep,) = verify_projection_proposals(
+        ss_base, [u1_num, u2_num], [num_card],
+        [{'action': 'propose', 'pattern_id': num_card['pattern_id'], 'alignment': num_align}],
+    )
+    assert num_rep['verified_groups'] == 0, num_rep
+
+
+
 
 

@@ -300,6 +300,23 @@ class SQLiteGraphIndex:
                 f'SELECT DISTINCT n.kind FROM kg_nodes n JOIN kg_node_scope_views v ON v.node_id=n.node_id '
                 f'WHERE v.scope_ref IN ({marks}) ORDER BY n.kind', [json.dumps(tokens)])]
 
+    def entity_type_descriptions(self, scopes):
+        """Return authorized entity type descriptions from kg_type_definitions."""
+        tokens = sorted(set(scopes))
+        if not tokens or not self.has_type_definitions:
+            return []
+        allowed = json.dumps(tokens)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT kind, description FROM kg_type_definitions d
+                   WHERE category = 'entities'
+                     AND NOT EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
+                                     WHERE g.value NOT IN (SELECT value FROM json_each(?)))
+                   ORDER BY kind""",
+                (allowed,),
+            )
+            return [{'type': row['kind'], 'description': row['description']} for row in rows]
+
     def authorized_relation_signatures(self, scopes):
         tokens = sorted(set(scopes))
         if not tokens:
@@ -974,3 +991,195 @@ class SQLiteGraphIndex:
             'truncation_reasons': sorted(truncation_reasons),
             'hub_skipped_nodes': sorted(hub_skipped),
         }
+
+    @staticmethod
+    def _hydrate_edge_rows(raw_edges) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for eid, versions in groupby(raw_edges, key=lambda record: record['edge_id']):
+            row = next(versions)
+            qualifiers = defaultdict(list)
+            refs, tables = set(), set()
+            observations = {}
+            for record in chain((row,), versions):
+                refs.update(json.loads(record['evidence_refs_json']))
+                tables.update(json.loads(record['source_tables_json']))
+                observations.update({canonical(item): item for item in json.loads(record['observations_json'])})
+                for key, values in json.loads(record['qualifiers_json']).items():
+                    for value in values:
+                        if value not in qualifiers[key]:
+                            qualifiers[key].append(value)
+            result.append({
+                'id': eid,
+                'source': row['src_id'],
+                'target': row['dst_id'],
+                'relation': row['rel_type'],
+                'weight': float(row['weight']),
+                'qualifiers': dict(qualifiers),
+                'evidence_refs': sorted(refs),
+                'source_tables': sorted(tables),
+                'observations': [observations[key] for key in sorted(observations)],
+            })
+        return result
+
+    def load_authorized_edges(
+        self,
+        edge_ids: Sequence[str] | set[str],
+        *,
+        scopes: Sequence[str] | set[str],
+    ) -> list[dict[str, Any]]:
+        ids = sorted({str(eid) for eid in edge_ids})
+        scope_list = sorted({str(s) for s in scopes})
+        if not ids or not scope_list:
+            return []
+        sc_ph = 'SELECT value FROM json_each(?)'
+        id_ph = 'SELECT value FROM json_each(?)'
+        with closing(self._connect()) as conn:
+            raw = conn.execute(
+                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
+                f'SELECT * FROM authorized WHERE edge_id IN ({id_ph}) ORDER BY edge_id, scope_ref',
+                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list), json.dumps(ids)],
+            )
+            return self._hydrate_edge_rows(raw)
+
+    def edges_between(
+        self,
+        node_ids: Sequence[str] | set[str],
+        *,
+        scopes: Sequence[str] | set[str],
+        max_edges: int = 512,
+    ) -> list[dict[str, Any]]:
+        """Find all authorized edges whose endpoints both belong to node_ids (hub-safe)."""
+        ids = sorted({str(nid) for nid in node_ids})
+        scope_list = sorted({str(s) for s in scopes})
+        if len(ids) < 2 or not scope_list:
+            return []
+        sc_ph = 'SELECT value FROM json_each(?)'
+        id_ph = 'SELECT value FROM json_each(?)'
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
+                f'SELECT edge_id, src_id, dst_id, rel_type, weight, source_tables_json '
+                f'FROM authorized '
+                f'WHERE src_id IN ({id_ph}) AND dst_id IN ({id_ph}) AND src_id != dst_id '
+                f'ORDER BY weight DESC, edge_id, scope_ref',
+                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list),
+                 json.dumps(ids), json.dumps(ids)],
+            )
+            edges: list[dict[str, Any]] = []
+            for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
+                first = next(versions)
+                tables = set(json.loads(first['source_tables_json']))
+                for rec in versions:
+                    tables.update(json.loads(rec['source_tables_json']))
+                edges.append({
+                    'id': eid,
+                    'source': first['src_id'],
+                    'target': first['dst_id'],
+                    'relation': first['rel_type'],
+                    'weight': float(first['weight']),
+                    'source_tables': sorted(tables),
+                })
+                if len(edges) >= max_edges:
+                    break
+            return edges
+
+    def one_hop_neighbors(
+        self,
+        node_ids: Sequence[str] | set[str],
+        *,
+        scopes: Sequence[str] | set[str],
+        max_per_node: int = 240,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Lightweight 1-hop adjacency for low-degree anchor candidates to intersect bridges."""
+        ids = sorted({str(nid) for nid in node_ids})
+        scope_list = sorted({str(s) for s in scopes})
+        if not ids or not scope_list:
+            return {}
+        sc_ph = 'SELECT value FROM json_each(?)'
+        id_ph = 'SELECT value FROM json_each(?)'
+        by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        seen_per_node: dict[str, set[str]] = defaultdict(set)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
+                f'SELECT edge_id, src_id, dst_id, rel_type, weight, source_tables_json '
+                f'FROM authorized '
+                f'WHERE (src_id IN ({id_ph}) OR dst_id IN ({id_ph})) AND src_id != dst_id '
+                f'ORDER BY edge_id, scope_ref',
+                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list),
+                 json.dumps(ids), json.dumps(ids)],
+            )
+            id_set = set(ids)
+            for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
+                first = next(versions)
+                tables = set(json.loads(first['source_tables_json']))
+                for rec in versions:
+                    tables.update(json.loads(rec['source_tables_json']))
+                summary = {
+                    'id': eid,
+                    'source': first['src_id'],
+                    'target': first['dst_id'],
+                    'relation': first['rel_type'],
+                    'weight': float(first['weight']),
+                    'source_tables': sorted(tables),
+                }
+                for endpoint, neighbor in ((first['src_id'], first['dst_id']), (first['dst_id'], first['src_id'])):
+                    if endpoint in id_set and eid not in seen_per_node[endpoint] and len(by_node[endpoint]) < max_per_node:
+                        seen_per_node[endpoint].add(eid)
+                        by_node[endpoint].append({**summary, 'neighbor': neighbor})
+        return dict(by_node)
+
+    def sample_neighbors_by_kind(
+        self,
+        node_ids: Sequence[str] | set[str],
+        kinds: Sequence[str] | set[str],
+        *,
+        scopes: Sequence[str] | set[str],
+        limit_per_kind: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Find representative authorized edges from anchor/bridge nodes to hinted target entity kinds."""
+        ids = sorted({str(nid) for nid in node_ids})
+        kind_list = sorted({str(k) for k in kinds})
+        scope_list = sorted({str(s) for s in scopes})
+        if not ids or not kind_list or not scope_list:
+            return []
+        sc_ph = 'SELECT value FROM json_each(?)'
+        id_ph = 'SELECT value FROM json_each(?)'
+        k_ph = 'SELECT value FROM json_each(?)'
+        picked: list[dict[str, Any]] = []
+        counts: dict[str, int] = defaultdict(int)
+        seen_edges: set[str] = set()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
+                f'SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json, '
+                f'       n.node_id AS target_node_id, n.kind AS target_kind '
+                f'FROM authorized e '
+                f'JOIN kg_nodes n ON (n.node_id = e.dst_id AND e.src_id IN ({id_ph})) '
+                f'                OR (n.node_id = e.src_id AND e.dst_id IN ({id_ph})) '
+                f'WHERE n.kind IN ({k_ph}) AND e.src_id != e.dst_id '
+                f'ORDER BY e.weight DESC, e.edge_id, e.scope_ref',
+                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list),
+                 json.dumps(ids), json.dumps(ids), json.dumps(kind_list)],
+            )
+            for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
+                first = next(versions)
+                tkind = first['target_kind']
+                if eid in seen_edges or counts[tkind] >= limit_per_kind:
+                    continue
+                seen_edges.add(eid)
+                counts[tkind] += 1
+                tables = set(json.loads(first['source_tables_json']))
+                for rec in versions:
+                    tables.update(json.loads(rec['source_tables_json']))
+                picked.append({
+                    'id': eid,
+                    'source': first['src_id'],
+                    'target': first['dst_id'],
+                    'relation': first['rel_type'],
+                    'weight': float(first['weight']),
+                    'source_tables': sorted(tables),
+                    'target_node_id': first['target_node_id'],
+                    'target_kind': tkind,
+                })
+        return picked

@@ -651,6 +651,42 @@ def analyze_indexed_overlap_patterns(contributors, policy=None):
             record('entity', basis, [f.descriptor(preferred_columns=preferred) for f in group], [_public_source(b) for b in bindings],
                    len(overlap), reasons, candidates, pair_coverage=coverage, evidenced_families=group,
                    witness_binding=None if basis == 'same_logical_keys_across_sources' else _public_source(key))
+            # When a logical-key overlap mixes multiple distinct sources (e.g. a workbook and a warehouse),
+            # a single review card forces the reviewer to pick one binding pair and starves the other source.
+            # Emit a focused per-source cross-table card whenever a single source_id has multi-table overlap
+            # across distinct contributors.
+            if basis == 'same_logical_keys_across_sources':
+                source_ids = sorted({b[0] for b in bindings})
+                if len(source_ids) > 1:
+                    for source_id in source_ids:
+                        src_members = [f for f in group if any(b[0] == source_id for b in f.by_source)]
+                        if len(src_members) < 2:
+                            continue
+                        src_projections = [
+                            set().union(*(f.by_source[b] for b in f.by_source if b[0] == source_id))
+                            for f in src_members
+                        ]
+                        for src_group, src_overlap, src_coverage in _overlapping_members(src_members, src_projections):
+                            if len({f.owner for f in src_group}) < 2:
+                                continue
+                            src_bindings = sorted({
+                                b for f in src_group for b in f.by_source
+                                if b[0] == source_id and (f.by_source[b] & src_overlap)
+                            })
+                            if len({b[:3] for b in src_bindings}) < 2:
+                                continue
+                            src_reasons = _authority_issues({f.owner for f in src_group}, inputs_by_owner)
+                            src_reasons.add('cross_source_identity_unverified')
+                            record(
+                                'entity',
+                                'same_typed_keys_and_names_across_sources',
+                                [f.descriptor() for f in src_group],
+                                [_public_source(b) for b in src_bindings],
+                                len(src_overlap),
+                                sorted(src_reasons),
+                                pair_coverage=src_coverage,
+                                evidenced_families=src_group,
+                            )
     aliases, alias_stats = _cross_table_name_candidates(families, family_rows, counts, inputs_by_owner)
     summary['cross_table_key_name_search'] = alias_stats
     summary['omitted_patterns'] += alias_stats['omitted_patterns']

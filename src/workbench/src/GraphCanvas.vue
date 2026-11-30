@@ -18,7 +18,7 @@ import { mergeDisplaySchema, metadataRelationValues, nodeCaption, nodeIdentity, 
 import type { DisplaySchema, MetadataEndpoint } from './graphLabels'
 import type { StandardNode } from './types'
 
-const props = defineProps<{ graph: Graph; layer: string; loading?: boolean; projectId?: string; includeCandidates?: boolean; configRevision?: string | number; version?: string; businessContext?: BusinessContext | null }>()
+const props = defineProps<{ graph: Graph; layer: string; loading?: boolean; projectId?: string; includeCandidates?: boolean; configRevision?: string | number; version?: string; businessContext?: BusinessContext | null; compact?: boolean }>()
 const snapshotVersion = computed(() => props.layer === 'business' ? props.version || (typeof props.graph.version_id === 'string' ? props.graph.version_id : '') : '')
 function graphUrl(endpoint: string, params: URLSearchParams) {
   if (props.businessContext != null && props.layer === 'business') params.set('business_context', JSON.stringify(props.businessContext))
@@ -54,10 +54,15 @@ async function loadFullGraph(restart = false) {
   if (restart || !fullTransfer) fullTransfer = newGraphTransfer()
   fullLoading.value = true; fullPaused.value = false; fullError.value = ''
   try {
-    await transferGraph(props.projectId, { layer: props.layer, version: snapshotVersion.value, businessContext: props.businessContext, includeCandidates: props.includeCandidates }, fullTransfer, fullController.signal, value => {
+    const loaded = await transferGraph(props.projectId, { layer: props.layer, version: snapshotVersion.value, businessContext: props.businessContext, includeCandidates: props.includeCandidates }, fullTransfer, fullController.signal, value => {
       if (epoch === fullEpoch) remote.value = value
     })
-    if (epoch === fullEpoch && !neighborhood.value && !cameraTouched) { await nextTick(); fit() }
+    if (epoch === fullEpoch && !neighborhood.value) {
+      // Nodes stream before edges; once edges arrive, recompute a topology-aware layout once
+      // so the full graph does not remain frozen in an edge-less flat depth-0 grid.
+      if (loaded.edges.length > 0) positions.value = placeNodes({ ...loaded, nodes: loaded.nodes })
+      if (!cameraTouched) { await nextTick(); fit() }
+    }
   } catch (error) {
     if (epoch !== fullEpoch) return
     if (invalidatesGraph(error)) discardGraph()
@@ -399,7 +404,8 @@ const measureCaption = captionContext?.measureText ? (text: string) => {
 const layoutCaption = (node: GraphNode) => wrapGraphLabel(display(node), 158, 2, measureCaption)
 const captionLines = computed(() => new Map(visible.value.map(node => [node.id, layoutCaption(node)])))
 const labelLines = (node: GraphNode) => captionLines.value.get(node.id) || layoutCaption(node)
-const metadataY = (node: GraphNode) => 43 + labelLines(node).length * 16
+const labelY = (node: GraphNode) => Math.max(26, Math.round(radius(node.id)) + 16)
+const metadataY = (node: GraphNode) => labelY(node) + labelLines(node).length * 16
 const kindColor = (node: GraphNode) => ['#407ff2', '#20a27e', '#9a6add', '#da9b37', '#54a6bc'][Math.max(0, kinds.value.indexOf(String(node.kind || node.layer || '节点'))) % 5]
 function reset() { zoom.value = 1; offset.value = { x: 0, y: 0 } }
 function setZoom(value: number) {
@@ -447,7 +453,8 @@ function bitmapNode(event: MouseEvent) {
   if (zoom.value < .65) return
   return [...visible.value].reverse().find(node => {
     const p = points.value.get(node.id)!
-    const labels: Array<[string, number, number]> = labelLines(node).map((line, index) => [line, 43 + index * 16, 13])
+    const baseY = labelY(node)
+    const labels: Array<[string, number, number]> = labelLines(node).map((line, index) => [line, baseY + index * 16, 13])
     labels.push([`${kindName(node.kind || node.layer)} · ${statusName(node.status)}`, metadataY(node), 11])
     if (scopeLabel(node)) labels.push([shortScope(node), metadataY(node) + 16, 11])
     return labels.some(([text, baseline, size]) => {
@@ -510,25 +517,29 @@ function paint() {
     const p = points.value.get(node.id)!
     if (p.x < left-110 || p.x > right+110 || p.y < top-90 || p.y > bottom+90) continue
     ctx.globalAlpha = ((search.value || selectedKind.value) && !matches.has(node.id)) || (focusedIds.value.size > 0 && !focusedIds.value.has(node.id)) ? .25 : 1
-    ctx.fillStyle = kindColor(node); ctx.strokeStyle = selected.value?.id === node.id ? '#172744' : kindColor(node)
-    ctx.setLineDash(node.status === 'candidate' ? [6,4] : node.status === 'unresolved' ? [2,4] : [])
-    ctx.lineWidth = selected.value?.id === node.id ? 3 : 1
+    ctx.fillStyle = kindColor(node)
+    ctx.strokeStyle = selected.value?.id === node.id ? '#172744' : node.is_seed ? '#1d4ed8' : node.is_bridge ? '#d97706' : kindColor(node)
+    ctx.setLineDash(node.status === 'candidate' ? [6,4] : node.status === 'unresolved' ? [2,4] : node.is_bridge ? [4,3] : [])
+    ctx.lineWidth = selected.value?.id === node.id ? 3 : (node.is_seed || node.is_bridge) ? 2.5 : 1
     ctx.beginPath(); ctx.arc(p.x, p.y, radius(node.id), 0, Math.PI * 2); ctx.fill(); ctx.stroke()
     if (zoom.value >= .65) {
+      const baseY = labelY(node)
       ctx.fillStyle = '#26364f'; ctx.textAlign = 'center'; ctx.font = '13px sans-serif'
-      labelLines(node).forEach((line, index) => ctx.fillText(line, p.x, p.y + 43 + index * 16))
+      labelLines(node).forEach((line, index) => ctx.fillText(line, p.x, p.y + baseY + index * 16))
       ctx.fillStyle = '#7888a2'; ctx.font = '11px sans-serif'; ctx.fillText(`${kindName(node.kind || node.layer)} · ${statusName(node.status)}`,p.x,p.y+metadataY(node))
       if (scopeLabel(node)) ctx.fillText(shortScope(node),p.x,p.y+metadataY(node)+16)
     }
   }
   ctx.globalAlpha = 1
 }
-watch([bitmap, positions, edges, zoom, offset, viewport, selected, selectedEdge, search, selectedKind], paint, { flush: 'post' })
+watch([bitmap, positions, visible, edges, zoom, offset, viewport, selected, selectedEdge, search, selectedKind, rawRelations], paint, { flush: 'post' })
 watch([() => props.graph, () => props.layer, () => props.projectId, () => props.includeCandidates, () => props.businessContext, snapshotVersion], () => {
   pendingPreviewRefresh = false
   fullEpoch++; fullController?.abort(); fullTransfer = undefined; fullLoading.value = false; fullPaused.value = false; fullError.value = ''; cameraTouched = false
   pageGeneration++; sceneController?.abort(); clearTimeout(searchTimer); neighborhood.value = null; savedScene = null; remote.value = null; pageLoading.value = false; positions.value = placeNodes({ ...props.graph, nodes: props.graph.nodes })
-  search.value = ''; searchMatches.value = null; searchMatchCount.value = null; selectedKind.value = ''; expansionOffsets.value.clear(); clearSelection(); reset()
+  search.value = ''; searchMatches.value = null; searchMatchCount.value = null; selectedKind.value = ''; expansionOffsets.value.clear(); clearSelection()
+  if (props.graph.nodes.length > 0) fit()
+  else reset()
   if (!deferFullGraph.value && fullTransport.value && !loadedGraphIsComplete(props.graph) && !props.loading) void loadFullGraph()
   else if (!fullTransport.value && serverPaging.value && Number(props.graph.total_nodes) <= 1000 && props.graph.next_offset != null) void loadScene()
 }, { immediate: true })
@@ -587,11 +598,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="graph-layout" :class="{ inspecting: selected || selectedEdge }">
+  <div class="graph-layout" :class="{ inspecting: selected || selectedEdge, compact: props.compact }">
     <section class="panel graph-panel">
       <div class="graph-toolbar">
         <div class="actions"><input v-model="search" class="graph-search" aria-label="搜索图节点" placeholder="搜索名称或编号"/><select v-model="selectedKind" aria-label="筛选节点类型" title="颜色表示节点类型，大小表示已加载的关联数量"><option value="">全部类型</option><option v-for="kind in kinds" :key="kind" :value="kind">{{ kindName(kind) }}{{ overview?.[kind] != null ? ' · ' + overview[kind] : '' }}</option></select></div>
-        <div class="actions"><button class="btn small" aria-label="缩小图谱" @click="setZoom(zoom / 1.2)">−</button><span class="muted">{{ Math.round(zoom * 100) }}%</span><button class="btn small" aria-label="放大图谱" @click="setZoom(zoom * 1.2)">+</button><button class="btn small" @click="fit">适配画布</button><button class="btn small" @click="reset">原始大小</button></div>
+        <div class="actions"><button class="btn small" aria-label="缩小图谱" @click="setZoom(zoom / 1.2)">−</button><span class="muted zoom-readout">{{ Math.round(zoom * 100) }}%</span><button class="btn small" aria-label="放大图谱" @click="setZoom(zoom * 1.2)">+</button><button class="btn small" @click="fit">适配画布</button><button class="btn small" @click="reset">原始大小</button></div>
       </div>
 
       <div v-if="neighborhood" class="neighborhood-toolbar" aria-label="两跳关联范围">
@@ -628,11 +639,11 @@ onUnmounted(() => {
           <g :transform="`translate(${offset.x} ${offset.y}) scale(${zoom})`">
             <g v-for="(edge, index) in edges" :key="`${edge.source}-${edge.target}-${index}`" class="graph-edge" :class="{ emphasized: selectedLine(edge) || (selected && (edge.source === selected.id || edge.target === selected.id)), subdued: focusedIds.size && !selectedLine(edge) && edge.source !== selected?.id && edge.target !== selected?.id, candidate: edge.status === 'candidate', unresolved: edge.status === 'unresolved' }" tabindex="0" role="button" :aria-label="`${endpointName(edge.source)} → ${endpointName(edge.target)} · ${edgeLabel(edge)} · ${statusName(edge.status)}`" @click="selectEdge(edge)" @keydown.enter="selectEdge(edge)" @keydown.space.prevent="selectEdge(edge)">
               <path :d="edgePath(edge)" marker-end="url(#arrow)"/><title>{{ edgeLabel(edge) }} · {{ statusName(edge.status) }}</title>
-              <text v-if="selected && (edge.source === selected.id || edge.target === selected.id)" :x="(points.get(edge.source)!.x + points.get(edge.target)!.x) / 2" :y="(points.get(edge.source)!.y + points.get(edge.target)!.y) / 2 - 7">{{ edgeLabel(edge) }}</text>
+              <text v-if="(props.compact && edges.length <= 24) || (selected && (edge.source === selected.id || edge.target === selected.id))" :x="(points.get(edge.source)!.x + points.get(edge.target)!.x) / 2" :y="(points.get(edge.source)!.y + points.get(edge.target)!.y) / 2 - 7">{{ edgeLabel(edge) }}</text>
             </g>
-            <g v-for="node in visible" :key="node.id" class="graph-node" :class="{ dimmed: ((search || selectedKind) && !filteredIds.has(node.id)) || (focusedIds.size && !focusedIds.has(node.id)), selected: selected?.id === node.id, candidate: node.status === 'candidate', unresolved: node.status === 'unresolved' }" :transform="`translate(${points.get(node.id)!.x} ${points.get(node.id)!.y})`" tabindex="0" role="button" :aria-label="display(node)" @click="nodeClick(node, $event)" @dblclick.stop="nodeDoubleClick(node)" @keydown.enter="selectNode(node)" @keydown.space.prevent="selectNode(node)">
+            <g v-for="node in visible" :key="node.id" class="graph-node" :class="{ dimmed: ((search || selectedKind) && !filteredIds.has(node.id)) || (focusedIds.size && !focusedIds.has(node.id)), selected: selected?.id === node.id, seed: node.is_seed === true, bridge: node.is_bridge === true, candidate: node.status === 'candidate', unresolved: node.status === 'unresolved' }" :transform="`translate(${points.get(node.id)!.x} ${points.get(node.id)!.y})`" tabindex="0" role="button" :aria-label="display(node)" @click="nodeClick(node, $event)" @dblclick.stop="nodeDoubleClick(node)" @keydown.enter="selectNode(node)" @keydown.space.prevent="selectNode(node)">
               <circle :r="radius(node.id)" :fill="kindColor(node)" :stroke="kindColor(node)"/><circle :r="radius(node.id) * .55" fill="#fff" fill-opacity=".16"/>
-              <text class="node-label" y="43"><tspan v-for="(line, index) in labelLines(node)" :key="index" x="0" :dy="index ? 16 : 0">{{ line }}</tspan></text><text class="node-kind" :y="metadataY(node)">{{ kindName(node.kind || node.layer) }} · {{ statusName(node.status) }}</text><text v-if="scopeLabel(node)" class="node-kind node-scope" :y="metadataY(node) + 16">{{ shortScope(node) }}</text><title>{{ display(node) }} · {{ statusName(node.status) }} · {{ scopeLabel(node) }}</title>
+              <text class="node-label" :y="labelY(node)"><tspan v-for="(line, index) in labelLines(node)" :key="index" x="0" :dy="index ? 16 : 0">{{ line }}</tspan></text><text class="node-kind" :y="metadataY(node)">{{ kindName(node.kind || node.layer) }} · {{ statusName(node.status) }}</text><text v-if="scopeLabel(node)" class="node-kind node-scope" :y="metadataY(node) + 16">{{ shortScope(node) }}</text><title>{{ display(node) }} · {{ statusName(node.status) }} · {{ scopeLabel(node) }}</title>
             </g>
           </g>
         </svg>
@@ -722,38 +733,40 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.graph-bitmap { user-select: none; display: block; width: 100%; height: 480px; touch-action: none; }
+.graph-bitmap { user-select: none; display: block; width: 100%; touch-action: none; }
 .graph-layout:not(.inspecting) { grid-template-columns: minmax(0, 1fr); }
 .graph-panel { min-width: 0; }
-.graph-canvas { position: relative; isolation: isolate; overflow: hidden; background-color: #f8fbfa; background-image: radial-gradient(#dce7e5 .8px, transparent .8px); background-size: 20px 20px; }
+.zoom-readout { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; font-size: 11px; }
+.graph-canvas { position: relative; isolation: isolate; overflow: hidden; background-color: #f8fbfc; background-image: radial-gradient(#d8e3eb .9px, transparent .9px); background-size: 20px 20px; }
 .graph-canvas, .graph-canvas svg, .graph-bitmap { height: clamp(380px, 58vh, 740px); min-height: 0; }
+.graph-layout.compact .graph-canvas, .graph-layout.compact .graph-canvas svg, .graph-layout.compact .graph-bitmap { height: clamp(300px, 42vh, 460px); min-height: 300px; }
 .graph-canvas.overview .graph-node text { visibility: hidden; }
-.graph-node .node-label { font-size: 13px; font-weight: 620; fill: #253c4c; }
-.graph-edge path { stroke: #99adb9; opacity: .78; stroke-width: 1px; vector-effect: non-scaling-stroke; }
-.graph-edge.emphasized path { stroke-width: 1.8px; }
-.graph-edge.emphasized path { stroke: #306cc8; opacity: 1; }
+.graph-node .node-label { font-size: 13px; font-weight: 600; fill: #203449; }
+.graph-node.seed > circle:first-child { stroke: #1d4ed8; stroke-width: 3.2px; filter: drop-shadow(0 0 6px #2868ed55); }
+.graph-node.bridge > circle:first-child { stroke: #d97706; stroke-width: 2.8px; stroke-dasharray: 4 2; filter: drop-shadow(0 0 5px #f59e0b55); }
+.graph-edge path { stroke: #94a8bb; opacity: .78; stroke-width: 1.1px; vector-effect: non-scaling-stroke; }
+.graph-edge.emphasized path { stroke: #2868ed; stroke-width: 2px; opacity: 1; }
 .graph-edge.subdued path { opacity: .2; }
-.graph-node.selected circle:first-child, .graph-node:focus-visible circle:first-child { stroke: #243e63; }
-.overview-label { position: absolute; transform: translateX(-50%); max-width: 126px; height: 22px; padding: 1px 5px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; line-height: 18px; border: 1px solid #cdd9dc; border-radius: 5px; font-size: 12px; font-weight: 570; color: #263e4a; background: #fff; cursor: pointer; }
-.overview-label.active, .overview-label:focus-visible { border-color: #306cc8; }
+.graph-node.selected circle:first-child, .graph-node:focus-visible circle:first-child { stroke: #172744; stroke-width: 3.4px; }
+.overview-label { position: absolute; transform: translateX(-50%); max-width: 132px; height: 23px; padding: 1px 7px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; line-height: 19px; border: 1px solid #cfdbe4; border-radius: 6px; font-size: 12px; font-weight: 560; color: #24384a; background: #ffffffeb; box-shadow: 0 2px 6px #172a4414; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+.overview-label:hover, .overview-label.active, .overview-label:focus-visible { border-color: #2868ed; box-shadow: 0 2px 8px #2868ed28; }
 .graph-detail .panel-head { position: sticky; z-index: 1; top: 0; background: #fff; }
-.graph-node.dimmed { opacity: .25; }
-.neighborhood-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 16px; }
+.graph-node.dimmed { opacity: .22; }
+.neighborhood-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 16px; background: #f4f8ff; border-bottom: 1px solid #dde8fb; font-size: 12px; }
 .neighborhood-explanation { flex-basis: 100%; }
-.kind-overview, .scene-node-list { padding: 8px 16px; display: flex; flex-wrap: wrap; gap: 8px; }
+.kind-overview, .scene-node-list { padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--line, #e5eaf2); background: #fbfcfe; font-size: 12px; }
+.scene-node-list summary { cursor: pointer; font-weight: 500; color: #475d7a; }
 .graph-edge { cursor: pointer; }
 .graph-relation-toggle, .line-evidence { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.graph-relation-toggle { padding: 8px 16px; border-bottom: 1px solid var(--line, #e5eaf2); background: #fcfdff; font-size: 12px; color: #475b75; }
 .line-evidence { margin-bottom: 12px; }
 .line-evidence h3 { width: 100%; }
 .graph-edge.candidate path, .graph-node.candidate > circle:first-child { stroke-dasharray: 6 4; }
 .graph-edge.unresolved path, .graph-node.unresolved > circle:first-child { stroke-dasharray: 2 4; }
 .relation-selection { display: block; width: 100%; text-align: left; background: transparent; color: inherit; cursor: pointer; border: 0; }
 .fact-detail { padding: 12px 0; border-bottom: 1px solid var(--border, #e2e8f0); }
-.relation-endpoints{overflow-wrap:anywhere;line-height:1.7}.support-detail{margin:8px 0;padding:6px;background:var(--surface-alt,#f8fafc)}.mapping-details summary{cursor:pointer}.fact-detail ul { padding-left: 18px; font-size: 12px; }
-</style>
-
-<style scoped>
-.graph-load-progress { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #e4e9f2; font-size: 13px; color: #52617a; }
-.graph-load-progress progress { width: 120px; accent-color: #407ff2; }
+.relation-endpoints{overflow-wrap:anywhere;line-height:1.7}.support-detail{margin:8px 0;padding:8px 10px;border-radius:6px;background:var(--surface-alt,#f8fafc)}.mapping-details summary{cursor:pointer}.fact-detail ul { padding-left: 18px; font-size: 12px; }
+.graph-load-progress { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 16px; background: #f7faff; border-bottom: 1px solid #e2eaf6; font-size: 12px; color: #4a5c78; }
+.graph-load-progress progress { width: 132px; height: 8px; accent-color: #2868ed; }
 .graph-load-progress [role="alert"] { width: 100%; color: #a3372c; margin: 0; }
 </style>

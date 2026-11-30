@@ -125,4 +125,39 @@ describe('full graph canvas', () => {
     expect(root.textContent).not.toContain('已加载完整图谱')
     expect(api.request.mock.calls.at(-1)![0]).toContain('/projects/other/')
   })
+  it('recomputes topology layout once edge batches arrive and auto-fits when graph prop updates', async () => {
+    const smallNodes = Array.from({ length: 6 }, (_, i) => ({ id: `c${i}`, label: `链节点${i}`, kind: 'Metric' }))
+    const smallEdges = Array.from({ length: 5 }, (_, i) => ({ id: `ce${i}`, source: `c${i}`, target: `c${i + 1}`, relation: 'NEXT' }))
+    const streamingInitial = {
+      complete_batches: true, generation: 'chain-1', nodes: smallNodes.slice(0, 3), edges: [],
+      total_nodes: 6, total_edges: 5, page_size: 3, next_offset: 3, truncated: true,
+    }
+    api.request.mockImplementation(async path => {
+      const url = new URL(path, 'http://local'), part = url.searchParams.get('part')!, offset = Number(url.searchParams.get('offset'))
+      const values = (part === 'nodes' ? smallNodes : smallEdges).slice(offset, offset + 3)
+      const total = part === 'nodes' ? smallNodes.length : smallEdges.length
+      return {
+        ...streamingInitial, part, offset,
+        next_offset: offset + values.length < total ? offset + values.length : null,
+        nodes: part === 'nodes' ? values : [], edges: part === 'edges' ? values : [],
+        matched_nodes: smallNodes.length, matched_edges: smallEdges.length,
+      }
+    })
+    const props = mount(streamingInitial)
+    await vi.waitFor(() => expect(root.textContent).toContain('已加载完整图谱'))
+    await nextTick()
+    const transforms = [...root.querySelectorAll<SVGGElement>('.graph-node')].map(el => el.getAttribute('transform') || '')
+    const xs = new Set(transforms.map(t => t.match(/translate\(([-\d.]+)/)?.[1]))
+    // Directed 6-node chain spans 6 distinct horizontal bands once edge-aware layout runs
+    // (instead of staying frozen in an edge-less 2-column grid from the nodes-only batch).
+    expect(xs.size).toBe(6)
+
+    // Replacing props.graph on an already-mounted canvas must auto-fit instead of staying un-fitted at 100%.
+    const wideNodes = Array.from({ length: 40 }, (_, i) => ({ id: `w${i}`, label: `宽图${i}`, kind: 'Item' }))
+    const wideEdges = Array.from({ length: 39 }, (_, i) => ({ id: `we${i}`, source: `w${i}`, target: `w${i + 1}`, relation: 'LINK' }))
+    props.graph = { complete_batches: false, generation: 'wide-2', nodes: wideNodes, edges: wideEdges, total_nodes: 40, total_edges: 39 } as unknown as typeof initial
+    await nextTick(); await nextTick()
+    const zoomText = root.querySelector('.zoom-readout')?.textContent?.trim() || ''
+    expect(Number.parseInt(zoomText, 10)).toBeLessThan(100)
+  })
 })

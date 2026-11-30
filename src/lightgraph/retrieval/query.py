@@ -23,7 +23,7 @@ class Condition(BaseModel):
 class RetrieveSubgraphRequest(BaseModel):
     model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
 
-    mode: Literal['search', 'drilldown', 'auto', 'dimensional', 'traverse', 'hierarchy'] = 'search'
+    mode: Literal['search', 'drilldown', 'auto', 'dimensional', 'traverse', 'hierarchy', 'subgraph'] = 'search'
     query: str = Field(default='', max_length=4000)
     node_id: str | None = Field(default=None, min_length=1, max_length=512)
     field: Literal['all', 'name', 'description'] = 'all'
@@ -87,6 +87,12 @@ class RetrieveSubgraphRequest(BaseModel):
             return self
         if self.direction == 'both' or 'target_kind' in options:
             raise ValueError('general_path_options_require_traverse')
+        if self.mode == 'subgraph':
+            if not self.query.strip() or options - {
+                    'mode', 'query', 'business_context', 'method', 'top_p_seeds',
+                    'max_depth', 'hub_degree_limit', 'max_nodes', 'max_edges'}:
+                raise ValueError('subgraph_requires_natural_language_query')
+            return self
         if self.mode == 'auto':
             if not self.query.strip() or options - {'mode', 'query', 'business_context', 'max_depth', 'max_nodes', 'max_edges',
                                                      'include_endpoint_variants'}:
@@ -130,6 +136,21 @@ class RetrieveSubgraphRequest(BaseModel):
         return answer
 
     def _run(self, retriever, scopes):
+        if self.mode == 'subgraph':
+            from .semantic_subgraph import retrieve_semantic_subgraph
+            options = self.model_fields_set
+            return retrieve_semantic_subgraph(
+                retriever,
+                self.query,
+                scopes,
+                business_context=self.business_context,
+                method=self.method,
+                top_p_seeds=self.top_p_seeds if 'top_p_seeds' in options else 8,
+                max_depth=self.max_depth if 'max_depth' in options else 3,
+                hub_degree_limit=self.hub_degree_limit if 'hub_degree_limit' in options else 250,
+                max_nodes=self.max_nodes if 'max_nodes' in options else 32,
+                max_edges=self.max_edges if 'max_edges' in options else 64,
+            )
         if self.mode == 'hierarchy':
             from .direct_hierarchy import retrieve_hierarchy
             return retrieve_hierarchy(retriever, self, scopes, term=self.query.strip(), direction=self.hierarchy_direction)

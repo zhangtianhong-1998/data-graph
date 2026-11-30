@@ -2,11 +2,12 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { ApiError, ensureSession, projectPath, request } from './api'
 import BusinessContextSelect from './BusinessContextSelect.vue'
+import GraphCanvas from './GraphCanvas.vue'
 import PropertyTable from './PropertyTable.vue'
 import RetrievalIndexControls from './RetrievalIndexControls.vue'
 import TechnicalDetails from './TechnicalDetails.vue'
 import AvailableContext from './AvailableRetrievalContext.vue'
-import type { AvailableRetrievalContext, BusinessContext, FactContext, EmbeddingConfig, RetrievalStatusResponse } from './types'
+import type { AvailableRetrievalContext, BusinessContext, FactContext, EmbeddingConfig, Graph, RetrievalStatusResponse } from './types'
 
 type Observation = { business_context?: FactContext; properties?: Record<string, unknown>; evidence_refs?: string[]; source_tables?: string[] }
 type PathStep = { source: string; target: string; relation: string; direction?: string; observations?: Observation[] }
@@ -121,6 +122,26 @@ interface RetrievalQueryResponse {
     path_groups?: Array<{ business_context: FactContext; context_status: string; paths_by_slot: Record<string, PathStep[]> }>
   }>
   connected_components: string[][]
+  subgraph?: {
+    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty'
+    pruned: boolean
+    query_modifiers: string[]
+    requested_kinds: string[]
+    connected_slots: string[]
+    unconnected_slots: string[]
+    selected_anchors: Record<string, string>
+    bridge_hops: number
+    hub_degree_limit?: number
+  }
+  related_tables?: Array<{
+    table: string
+    covered_slots: string[]
+    relations: string[]
+    key_columns: string[]
+    property_columns: string[]
+    node_count: number
+    edge_count: number
+  }>
   truncated: boolean
   truncation_reasons: string[]
 }
@@ -139,8 +160,9 @@ const emit = defineEmits<{
 
 const queryText = ref('')
 const businessContext = ref<BusinessContext | null>(null)
-const queryKind = ref<'question' | 'hierarchy' | 'atomic'>('question')
+const queryKind = ref<'question' | 'subgraph' | 'hierarchy' | 'atomic'>('question')
 const atomicOpen = computed(() => queryKind.value === 'atomic')
+const subgraphMaxDepth = ref(3)
 const hierarchyDirection = ref<'children' | 'parents'>('children')
 const hierarchyInput = ref<'query' | 'node_id'>('query')
 const anchorText = ref('')
@@ -226,6 +248,40 @@ const contextLabel = (context?: FactContext) => !context || context.status === '
   : context.status === 'global' ? '通用知识' : Object.entries(context.dimensions).map(([key, value]) => `${key}：${String(value)}`).join(' · ')
 const nodeLabel = (id: string) => nodeMap.value.get(id)?.display_name ||
   result.value?.available_context?.nodes.find(n => n.id === id)?.display_name || id
+const connectivityLabels: Record<string, { text: string; tone: string }> = {
+  full: { text: '全连通子图', tone: 'green' },
+  partial: { text: '部分连通子图', tone: 'amber' },
+  single_anchor: { text: '单锚点子图', tone: 'blue' },
+  disconnected: { text: '未连通（独立锚点）', tone: 'amber' },
+  empty: { text: '未命中锚点', tone: '' },
+}
+const subgraphVisualGraph = computed<Graph | null>(() => {
+  if (!showMainGraph.value || !result.value?.nodes.length) return null
+  return {
+    nodes: result.value.nodes.map(n => ({
+      id: n.id,
+      label: n.display_name || n.chinese_name || n.id,
+      kind: n.kind,
+      status: 'accepted',
+      identity: n.identity,
+      is_seed: n.is_seed,
+      is_bridge: n.is_bridge,
+      matched_slots: n.matched_slots,
+      properties: {
+        ...(n.english_name ? { english_name: [n.english_name] } : {}),
+        ...(n.description ? { description: [n.description] } : {}),
+        ...(n.matched_slots?.length ? { matched_slots: n.matched_slots } : {}),
+      },
+    })),
+    edges: result.value.edges.map(e => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      relation: e.relation,
+      status: 'accepted',
+    })),
+  }
+})
 
 const generatingSQL = ref(false)
 async function runQuery(withSQL = false, candidateId?: string) {
@@ -245,6 +301,14 @@ async function runQuery(withSQL = false, candidateId?: string) {
     body.mode = 'hierarchy'
     body.hierarchy_direction = candidateId ? directionForCandidate : hierarchyDirection.value
     body[candidateId ? 'node_id' : hierarchyInput.value] = candidateId || anchorText.value.trim()
+  } else if (queryKind.value === 'subgraph') {
+    Object.assign(body, {
+      mode: 'subgraph',
+      query: queryText.value.trim(),
+      method: method.value,
+      top_p_seeds: topPSeeds.value,
+      max_depth: subgraphMaxDepth.value,
+    })
   } else if (!atomicOpen.value) {
     body.query = queryText.value.trim()
   } else if (mode.value === 'id') {
@@ -300,6 +364,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
         <form class="retrieval-form" @submit.prevent="runQuery()">
           <div class="retrieval-modes" role="group" aria-label="查询方式">
             <button type="button" :aria-pressed="queryKind === 'question'" @click="queryKind = 'question'">问题检索</button>
+            <button type="button" :aria-pressed="queryKind === 'subgraph'" @click="queryKind = 'subgraph'">语义子图</button>
             <button type="button" :aria-pressed="queryKind === 'hierarchy'" @click="queryKind = 'hierarchy'">直接上下级</button>
             <button type="button" :aria-pressed="atomicOpen" @click="queryKind = 'atomic'">调试检索算子</button>
           </div>
@@ -317,6 +382,24 @@ async function runQuery(withSQL = false, candidateId?: string) {
             <label for="retrieval-query">问题</label>
             <textarea id="retrieval-query" v-model="queryText" maxlength="4000" rows="3" required :disabled="working" placeholder="输入想查的问题，或粘贴一段文字"/>
           </div>
+          <template v-if="queryKind === 'subgraph'">
+            <div class="field">
+              <label for="retrieval-query">业务查询或自然语言文本</label>
+              <textarea id="retrieval-query" v-model="queryText" maxlength="4000" rows="3" required :disabled="working" placeholder="输入简短查询（如“亚太ssd今年收入”）或长段业务问题，自动抽取多实体并剪枝出最小连通子图与关联物理表"/>
+            </div>
+            <details class="retrieval-options">
+              <summary>子图剪枝参数</summary>
+              <div class="retrieval-params">
+                <div class="field"><label for="subgraph-method">匹配方式</label>
+                  <select id="subgraph-method" v-model="method" :disabled="working"><option v-if="activeStatus?.vectorized" value="hybrid">混合检索</option><option value="keyword">关键词</option><option v-if="activeStatus?.vectorized" value="vector">向量相似度</option></select>
+                </div>
+                <div class="field"><label for="subgraph-depth">最大桥接跳数</label>
+                  <select id="subgraph-depth" v-model.number="subgraphMaxDepth" :disabled="working"><option :value="1">1 跳直连</option><option :value="2">2 跳桥接</option><option :value="3">3 跳桥接</option></select>
+                </div>
+                <div class="field"><label for="subgraph-seeds">单槽候选数</label><input id="subgraph-seeds" v-model.number="topPSeeds" type="number" min="1" max="12" required :disabled="working"/></div>
+              </div>
+            </details>
+          </template>
           <template v-if="atomicOpen">
           <div class="retrieval-modes" role="group" aria-label="检索方式">
             <button v-for="item in ([['search','文本检索'], ['id','按节点 ID'], ['traverse','多层关联'], ['drilldown','路径下钻']] as const)" :key="item[0]" type="button" :aria-pressed="mode === item[0]" @click="mode = item[0]">{{ item[1] }}</button>
@@ -372,7 +455,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
           </details>
           <div class="actions">
             <button class="btn primary" type="submit" :disabled="working || syncing || !indexReady || !hasInput">{{ (working && !generatingSQL) ? '正在检索…' : '检索' }}</button>
-            <button v-if="queryKind === 'question'" class="btn" type="button" :disabled="working || syncing || !indexReady || !hasInput" @click="runQuery(true)">{{ working && generatingSQL ? '正在召回并生成 SQL…' : '召回并试写 SQL' }}</button>
+            <button v-if="queryKind === 'question' || queryKind === 'subgraph'" class="btn" type="button" :disabled="working || syncing || !indexReady || !hasInput" @click="runQuery(true)">{{ working && generatingSQL ? '正在召回并生成 SQL…' : '召回并试写 SQL' }}</button>
             <button v-if="working" class="btn small" type="button" @click="clearResult">停止等待</button>
             <span v-if="activeStatus?.has_graph && !indexReady" class="field-hint">请先为当前图谱建立索引。</span>
           </div>
@@ -385,9 +468,28 @@ async function runQuery(withSQL = false, candidateId?: string) {
       <section class="panel retrieval-summary-panel">
         <div class="panel-head">
           <h2>检索结果</h2>
-          <span v-if="atomicOpen" class="badge blue">连通分量 {{ result.connected_components.length }}</span>
+          <div class="actions">
+            <span v-if="result.subgraph" class="badge" :class="connectivityLabels[result.subgraph.connectivity]?.tone || ''">{{ connectivityLabels[result.subgraph.connectivity]?.text || result.subgraph.connectivity }}</span>
+            <span v-if="atomicOpen || result.subgraph" class="badge blue">连通分量 {{ result.connected_components.length }}</span>
+          </div>
         </div>
         <div class="panel-body">
+          <section v-if="result.subgraph" class="subgraph-overview" aria-label="语义子图摘要">
+            <div class="subgraph-meta-bar">
+              <span v-if="result.subgraph.connected_slots.length" class="badge green">已连通槽位 {{ result.subgraph.connected_slots.length }}</span>
+              <span v-if="result.subgraph.unconnected_slots.length" class="badge amber">未连通槽位：{{ result.subgraph.unconnected_slots.join('、') }}</span>
+              <span v-if="result.subgraph.query_modifiers.length" class="badge">修饰/时间词：{{ result.subgraph.query_modifiers.join('、') }}</span>
+              <span v-if="result.subgraph.requested_kinds.length" class="badge blue">目标类型提示：{{ result.subgraph.requested_kinds.join('、') }}</span>
+            </div>
+            <div v-if="Object.keys(result.subgraph.selected_anchors || {}).length" class="subgraph-slot-chips">
+              <span v-for="(anchorId, slotName) in result.subgraph.selected_anchors" :key="slotName" class="subgraph-slot-chip">
+                <strong>{{ slotName }}</strong>
+                <span class="muted">→</span>
+                <span>{{ nodeLabel(anchorId) }}</span>
+                <small v-if="nodeMap.get(anchorId)?.kind" class="badge">{{ nodeMap.get(anchorId)!.kind }}</small>
+              </span>
+            </div>
+          </section>
           <section v-if="result.sql_preview" class="sql-preview" aria-label="SQL 草稿">
             <h3>SQL 草稿</h3>
             <small v-if="result.sql_preview.sql">由项目模型生成，未执行。</small>
@@ -503,12 +605,35 @@ async function runQuery(withSQL = false, candidateId?: string) {
           <div v-if="showMainGraph" class="report-summary">
             <div><small>子图节点</small><strong>{{ result.nodes.length }}</strong></div>
             <div><small>关系</small><strong>{{ result.edges.length }}</strong></div>
-            <div v-if="atomicOpen"><small>种子节点</small><strong>{{ result.nodes.filter(n => n.is_seed).length }}</strong></div>
-            <div v-if="atomicOpen"><small>桥接节点</small><strong>{{ result.bridge_nodes.length }}</strong></div>
+            <div v-if="atomicOpen || result.subgraph"><small>种子节点</small><strong>{{ result.nodes.filter(n => n.is_seed).length }}</strong></div>
+            <div v-if="atomicOpen || result.subgraph"><small>桥接节点</small><strong>{{ result.bridge_nodes.length }}</strong></div>
+            <div v-if="result.related_tables?.length"><small>关联物理表</small><strong>{{ result.related_tables.length }}</strong></div>
             <div v-if="atomicOpen"><small>授权域</small><strong>{{ result.scopes.join(', ') }}</strong></div>
           </div>
 
-          <div v-if="atomicOpen && result.slots.length" class="slot-grid">
+          <section v-if="result.related_tables?.length" class="related-tables-section" aria-label="关联物理表与列映射">
+            <h3>关联物理表与列映射 ({{ result.related_tables.length }})</h3>
+            <div class="related-tables-grid">
+              <article v-for="tbl in result.related_tables" :key="tbl.table" class="related-table-card">
+                <div class="related-table-head">
+                  <span class="related-table-name">{{ tbl.table }}</span>
+                  <span class="badge blue">{{ tbl.node_count }} 节点 · {{ tbl.edge_count }} 边</span>
+                </div>
+                <div v-if="tbl.covered_slots.length" class="chips">
+                  <span v-for="slot in tbl.covered_slots" :key="slot" class="badge green">{{ slot }}</span>
+                </div>
+                <div v-if="tbl.relations.length" class="chips">
+                  <span v-for="rel in tbl.relations" :key="rel" class="badge">{{ rel }}</span>
+                </div>
+                <div class="related-table-cols">
+                  <div v-if="tbl.key_columns.length">键列：<code v-for="col in tbl.key_columns" :key="col">{{ col }}</code></div>
+                  <div v-if="tbl.property_columns.length">属性列：<code v-for="col in tbl.property_columns.slice(0, 12)" :key="col">{{ col }}</code></div>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <div v-if="(atomicOpen || result.subgraph) && result.slots.length" class="slot-grid">
             <div v-for="slot in result.slots" :key="slot.surface" class="slot-card">
               <h3>{{ slot.surface }}</h3>
               <p v-if="!slot.candidates.length" class="field-hint">无匹配候选</p>
@@ -529,6 +654,18 @@ async function runQuery(withSQL = false, candidateId?: string) {
             </div>
           </div>
         </div>
+      </section>
+
+      <section v-if="subgraphVisualGraph" class="panel subgraph-visual-panel" aria-label="召回子图可视化">
+        <div class="panel-head">
+          <h2>召回子图可视化</h2>
+          <div class="subgraph-legend">
+            <span><i class="legend-dot seed"></i>种子锚点</span>
+            <span><i class="legend-dot bridge"></i>桥接节点</span>
+            <span><i class="legend-dot neighbor"></i>扩展节点</span>
+          </div>
+        </div>
+        <GraphCanvas :graph="subgraphVisualGraph" layer="business" :project-id="projectId" compact/>
       </section>
 
       <div v-if="showMainGraph" class="two-fields retrieval-detail-grid">
@@ -562,7 +699,12 @@ async function runQuery(withSQL = false, candidateId?: string) {
                 <thead><tr><th>实体名称</th><th>类型</th><th>英文名</th><th>标识键</th></tr></thead>
                 <tbody>
                   <tr v-for="node in result.nodes" :key="node.id">
-                    <td>{{ node.display_name || node.chinese_name || node.id }}<small class="result-node-id mono">{{ node.id }}</small></td>
+                    <td>
+                      {{ node.display_name || node.chinese_name || node.id }}
+                      <span v-if="node.is_seed" class="badge blue">种子</span>
+                      <span v-if="node.is_bridge" class="badge amber">桥接</span>
+                      <small class="result-node-id mono">{{ node.id }}</small>
+                    </td>
                     <td><span class="badge">{{ node.kind }}</span></td>
                     <td class="mono">{{ node.english_name || '—' }}</td>
                     <td class="mono">{{ JSON.stringify(node.identity || {}) }}</td>

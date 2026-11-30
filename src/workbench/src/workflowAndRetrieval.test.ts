@@ -912,4 +912,87 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     expect(config.workflow?.merge_nodes?.[0]?.merge_policy).toBeUndefined()
   })
 
+  it('语义子图模式支持短/长问句剪枝、可视化画布、关联表卡片及试写 SQL', async () => {
+    vectorizedState = { ...vectorizedState, vectorized: true, status: 'vectorized' }
+    retrievalFixture = {
+      query: '亚太ssd今年收入',
+      scopes: ['public'],
+      slots: [
+        { surface: '亚太', source: 'subgraph_slot', candidates: [{ node_id: 'n_apac', kind: 'region', display_name: '亚太地区部', rrf_score: 0.91, vec_rank: 1, vec_score: 0.84, lex_rank: 1, match_type: 'exact' }] },
+        { surface: 'ssd', source: 'subgraph_slot', candidates: [{ node_id: 'n_ssd', kind: 'product', display_name: 'SSD 部件', rrf_score: 0.88, vec_rank: 1, vec_score: 0.78, lex_rank: 1, match_type: 'exact' }] },
+        { surface: '收入', source: 'subgraph_slot', candidates: [{ node_id: 'n_rev', kind: 'report_item', display_name: '收入', rrf_score: 0.95, vec_rank: 1, vec_score: 0.92, lex_rank: 1, match_type: 'exact' }] },
+      ],
+      nodes: [
+        { id: 'n_apac', kind: 'region', display_name: '亚太地区部', is_seed: true, is_bridge: false, matched_slots: ['亚太'], identity: { region_code: 'APAC' } },
+        { id: 'n_rev', kind: 'report_item', display_name: '收入', is_seed: true, is_bridge: true, matched_slots: ['收入'], identity: { report_item_code: 'revenue' } },
+        { id: 'n_ssd', kind: 'product', display_name: 'SSD 部件', is_seed: true, is_bridge: false, matched_slots: ['ssd'], identity: { prod_code: 'SSD_01' } },
+      ],
+      edges: [
+        { id: 'e1', source: 'n_apac', target: 'n_rev', relation: 'region_report_item', observations: [] },
+        { id: 'e2', source: 'n_ssd', target: 'n_rev', relation: 'product_report_item', observations: [] },
+      ],
+      bridge_nodes: [
+        { node_id: 'n_rev', kind: 'report_item', display_name: '收入', bridge_role: 'connector', matched_slots: ['亚太', 'ssd', '收入'] },
+      ],
+      connected_components: [['n_apac', 'n_rev', 'n_ssd']],
+      subgraph: {
+        connectivity: 'full',
+        pruned: true,
+        query_modifiers: ['今年'],
+        requested_kinds: [],
+        connected_slots: ['亚太', 'ssd', '收入'],
+        unconnected_slots: [],
+        selected_anchors: { 亚太: 'n_apac', ssd: 'n_ssd', 收入: 'n_rev' },
+        bridge_hops: 2,
+      },
+      related_tables: [
+        {
+          table: 'gauss.dm_fin.income_adv_f',
+          covered_slots: ['亚太', 'ssd', '收入'],
+          relations: ['region_report_item', 'product_report_item'],
+          key_columns: ['metriccode', 'prod_code', 'region_code'],
+          property_columns: ['period_month', 'year'],
+          node_count: 3,
+          edge_count: 2,
+        },
+      ],
+      agent_context: { subgraph: { connectivity: 'full' }, related_tables: [{ table: 'gauss.dm_fin.income_adv_f' }] },
+      sql_preview: { status: 'generated', sql: 'SELECT SUM(amt) FROM dm_fin.income_adv_f WHERE year = 2026' },
+    }
+
+    await mountReady()
+    button('运行与结果').click()
+    await nextTick()
+    button('子图召回').click()
+    await vi.waitFor(() => expect(root.querySelector('#retrieval-query')).not.toBeNull())
+
+    button('语义子图').click()
+    await nextTick()
+    const query = root.querySelector<HTMLTextAreaElement>('#retrieval-query')!
+    query.value = '亚太ssd今年收入'
+    query.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+
+    button('召回并试写 SQL').click()
+    await vi.waitFor(() => expect(root.querySelector('.related-tables-section')).not.toBeNull())
+
+    const lastReq = requests.filter(r => r.url.includes('/retrieval/query')).at(-1)!
+    expect(lastReq.url).toContain('sql_preview=true')
+    expect(JSON.parse(lastReq.body!)).toMatchObject({
+      mode: 'subgraph',
+      query: '亚太ssd今年收入',
+      method: 'hybrid',
+      max_depth: 3,
+    })
+
+    expect(root.textContent).toContain('全连通子图')
+    expect(root.textContent).toContain('修饰/时间词：今年')
+    expect(root.querySelector('.related-tables-section')?.textContent).toContain('gauss.dm_fin.income_adv_f')
+    expect(root.querySelector('.related-tables-section')?.textContent).toContain('period_month')
+    expect(root.querySelector('.subgraph-visual-panel')).not.toBeNull()
+    expect(root.querySelectorAll('.subgraph-visual-panel .graph-node.seed')).toHaveLength(3)
+    expect(root.querySelectorAll('.subgraph-visual-panel .graph-node.bridge')).toHaveLength(1)
+    expect(root.querySelector('.sql-preview code')?.textContent).toContain('income_adv_f')
+  })
+
 })
