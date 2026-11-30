@@ -144,55 +144,56 @@ def agent_context(answer, *, version=None, sources=()):
             if add('edges', {'part': label, **row}):
                 edge_ids.add(edge['id'])
                 supported.append(edge)
-    # Give each selected path endpoint and relationship a turn before including
-    # another observation from a heavily referenced entity.
-    priority_refs = priority | priority_edges
-    pending = deque(observations(item) for item in sorted(supported, key=lambda item: item['id'] not in priority_refs))
-    retained_bindings = []
-    while pending and remaining['bindings'] > 0:
-        stream = pending.popleft()
-        observation = next(stream, None)
-        if observation is not None:
-            binding, citations = observation
-            retained = add('bindings', binding)
-            if not retained and 'properties' in binding:
-                # Preserve an entire physical mapping even when one property is document-sized.
-                binding.pop('properties')
-                binding['properties_omitted'] = True
+    if answer.get('include_data_bindings') is not False:
+        # Give each selected path endpoint and relationship a turn before including
+        # another observation from a heavily referenced entity.
+        priority_refs = priority | priority_edges
+        pending = deque(observations(item) for item in sorted(supported, key=lambda item: item['id'] not in priority_refs))
+        retained_bindings = []
+        while pending and remaining['bindings'] > 0:
+            stream = pending.popleft()
+            observation = next(stream, None)
+            if observation is not None:
+                binding, citations = observation
                 retained = add('bindings', binding)
-            if retained:
-                retained_bindings.append((binding, citations))
-            pending.append(stream)
-    if pending:
-        context['truncated'] = context['evidence_truncated'] = True
-    # Reserve the existing mappings first. Distinct observations of the same
-    # mapping may cite different rows; each citation stays with its own ID.
-    for binding, citations in retained_bindings:
-        if not citations:
-            continue
-        base = dict(binding)
-        emitted = set()
-        for obs in citations:
-            citation = _row_citation(obs)
-            key = citation.get('observation_id')
-            if key in emitted:
+                if not retained and 'properties' in binding:
+                    # Preserve an entire physical mapping even when one property is document-sized.
+                    binding.pop('properties')
+                    binding['properties_omitted'] = True
+                    retained = add('bindings', binding)
+                if retained:
+                    retained_bindings.append((binding, citations))
+                pending.append(stream)
+        if pending:
+            context['truncated'] = context['evidence_truncated'] = True
+        # Reserve the existing mappings first. Distinct observations of the same
+        # mapping may cite different rows; each citation stays with its own ID.
+        for binding, citations in retained_bindings:
+            if not citations:
                 continue
-            locator = citation.get('source_row_witness')
-            # Even the shortest JSON interval uses six bytes including its delimiter.
-            if locator and len(locator['rows']) * 6 > _BINDING_BYTES:
-                context['truncated'] = context['evidence_truncated'] = True
-                del citation['source_row_witness']
-            if not citation:
-                continue
-            key = key or _compact(citation)
-            if key in emitted:
-                continue
-            replace = None if emitted else binding
-            retained = add('bindings', {**base, **citation}, replace=replace)
-            if not retained and 'source_row_witness' in citation and 'observation_id' in citation:
-                retained = add('bindings', {**base, 'observation_id': citation['observation_id']}, replace=replace)
-            if retained:
-                emitted.add(key)
+            base = dict(binding)
+            emitted = set()
+            for obs in citations:
+                citation = _row_citation(obs)
+                key = citation.get('observation_id')
+                if key in emitted:
+                    continue
+                locator = citation.get('source_row_witness')
+                # Even the shortest JSON interval uses six bytes including its delimiter.
+                if locator and len(locator['rows']) * 6 > _BINDING_BYTES:
+                    context['truncated'] = context['evidence_truncated'] = True
+                    del citation['source_row_witness']
+                if not citation:
+                    continue
+                key = key or _compact(citation)
+                if key in emitted:
+                    continue
+                replace = None if emitted else binding
+                retained = add('bindings', {**base, **citation}, replace=replace)
+                if not retained and 'source_row_witness' in citation and 'observation_id' in citation:
+                    retained = add('bindings', {**base, 'observation_id': citation['observation_id']}, replace=replace)
+                if retained:
+                    emitted.add(key)
     for bridge in answer.get('bridge_nodes', []):
         if bridge['node_id'] not in node_ids:
             context['truncated'] = True
@@ -242,8 +243,16 @@ def agent_context(answer, *, version=None, sources=()):
     if answer.get('subgraph'):
         context['subgraph'] = _fields(answer['subgraph'], (
             'status', 'connectivity', 'connected_slots', 'unconnected_slots',
-            'query_modifiers', 'requested_kinds', 'pruned',
+            'query_modifiers', 'unresolved_terms', 'requested_kinds', 'candidate_count', 'pruned',
         ))
-    if answer.get('related_tables'):
+    if answer.get('subgraphs'):
+        context['subgraphs'] = answer['subgraphs'][:5]
+    if answer.get('narrative'):
+        context['narrative'] = answer['narrative']
+    if answer.get('markdown_context'):
+        context['markdown_context'] = answer['markdown_context']
+    if answer.get('yaml_context'):
+        context['yaml_context'] = answer['yaml_context']
+    if answer.get('include_data_bindings') is not False and answer.get('related_tables'):
         context['related_tables'] = answer['related_tables'][:16]
     return context

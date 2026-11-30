@@ -317,6 +317,23 @@ class SQLiteGraphIndex:
             )
             return [{'type': row['kind'], 'description': row['description']} for row in rows]
 
+    def relation_type_descriptions(self, scopes):
+        """Return authorized relation type descriptions from kg_type_definitions."""
+        tokens = sorted(set(scopes))
+        if not tokens or not self.has_type_definitions:
+            return []
+        allowed = json.dumps(tokens)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """SELECT kind, description FROM kg_type_definitions d
+                   WHERE category = 'relations'
+                     AND NOT EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
+                                     WHERE g.value NOT IN (SELECT value FROM json_each(?)))
+                   ORDER BY kind""",
+                (allowed,),
+            )
+            return [{'type': row['kind'], 'description': row['description']} for row in rows]
+
     def authorized_relation_signatures(self, scopes):
         tokens = sorted(set(scopes))
         if not tokens:
@@ -1048,22 +1065,25 @@ class SQLiteGraphIndex:
         scopes: Sequence[str] | set[str],
         max_edges: int = 512,
     ) -> list[dict[str, Any]]:
-        """Find all authorized edges whose endpoints both belong to node_ids (hub-safe)."""
+        """Find all authorized edges whose endpoints both belong to node_ids (index-backed, hub-safe)."""
         ids = sorted({str(nid) for nid in node_ids})
         scope_list = sorted({str(s) for s in scopes})
         if len(ids) < 2 or not scope_list:
             return []
+        sc_json = json.dumps(scope_list)
+        id_json = json.dumps(ids)
         sc_ph = 'SELECT value FROM json_each(?)'
         id_ph = 'SELECT value FROM json_each(?)'
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
-                f'SELECT edge_id, src_id, dst_id, rel_type, weight, source_tables_json '
-                f'FROM authorized '
-                f'WHERE src_id IN ({id_ph}) AND dst_id IN ({id_ph}) AND src_id != dst_id '
-                f'ORDER BY weight DESC, edge_id, scope_ref',
-                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list),
-                 json.dumps(ids), json.dumps(ids)],
+                f'SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json '
+                f'FROM kg_edges e '
+                f'WHERE e.src_id IN ({id_ph}) AND e.dst_id IN ({id_ph}) AND e.src_id != e.dst_id '
+                f'  AND e.scope_ref IN ({sc_ph}) '
+                f'  AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
+                f'  AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
+                f'ORDER BY e.weight DESC, e.edge_id, e.scope_ref',
+                [id_json, id_json, sc_json, sc_json, sc_json],
             )
             edges: list[dict[str, Any]] = []
             for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
@@ -1090,24 +1110,34 @@ class SQLiteGraphIndex:
         scopes: Sequence[str] | set[str],
         max_per_node: int = 240,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Lightweight 1-hop adjacency for low-degree anchor candidates to intersect bridges."""
+        """Index-backed 1-hop adjacency for low-degree anchor candidates to intersect bridges."""
         ids = sorted({str(nid) for nid in node_ids})
         scope_list = sorted({str(s) for s in scopes})
         if not ids or not scope_list:
             return {}
+        sc_json = json.dumps(scope_list)
+        id_json = json.dumps(ids)
         sc_ph = 'SELECT value FROM json_each(?)'
         id_ph = 'SELECT value FROM json_each(?)'
         by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
         seen_per_node: dict[str, set[str]] = defaultdict(set)
         with closing(self._connect()) as conn:
+            # Separate outgoing (idx_edges_out) and incoming (idx_edges_in) queries avoid full table scans.
             rows = conn.execute(
-                f'WITH authorized AS ({self._authorized_edges_sql(sc_ph)}) '
-                f'SELECT edge_id, src_id, dst_id, rel_type, weight, source_tables_json '
-                f'FROM authorized '
-                f'WHERE (src_id IN ({id_ph}) OR dst_id IN ({id_ph})) AND src_id != dst_id '
-                f'ORDER BY edge_id, scope_ref',
-                [json.dumps(scope_list), json.dumps(scope_list), json.dumps(scope_list),
-                 json.dumps(ids), json.dumps(ids)],
+                f'SELECT edge_id, src_id, dst_id, rel_type, weight, source_tables_json, scope_ref FROM ('
+                f'  SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json, e.scope_ref '
+                f'  FROM kg_edges e '
+                f'  WHERE e.src_id IN ({id_ph}) AND e.src_id != e.dst_id AND e.scope_ref IN ({sc_ph}) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
+                f'  UNION ALL '
+                f'  SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json, e.scope_ref '
+                f'  FROM kg_edges e '
+                f'  WHERE e.dst_id IN ({id_ph}) AND e.src_id != e.dst_id AND e.scope_ref IN ({sc_ph}) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
+                f') ORDER BY edge_id, scope_ref',
+                [id_json, sc_json, sc_json, sc_json, id_json, sc_json, sc_json, sc_json],
             )
             id_set = set(ids)
             for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
@@ -1128,6 +1158,88 @@ class SQLiteGraphIndex:
                         seen_per_node[endpoint].add(eid)
                         by_node[endpoint].append({**summary, 'neighbor': neighbor})
         return dict(by_node)
+
+    def expand_kind_from_anchors(
+        self,
+        anchor_ids: Sequence[str] | set[str],
+        target_kinds: Sequence[str] | set[str],
+        *,
+        scopes: Sequence[str] | set[str],
+        sample_limit: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Grouped 1-hop drill-down summary from anchor nodes to target entity kinds (returns exact counts + samples)."""
+        ids = sorted({str(nid) for nid in anchor_ids})
+        kind_list = sorted({str(k) for k in target_kinds})
+        scope_list = sorted({str(s) for s in scopes})
+        if not ids or not kind_list or not scope_list:
+            return []
+        sc_json = json.dumps(scope_list)
+        id_json = json.dumps(ids)
+        k_json = json.dumps(kind_list)
+        sc_ph = 'SELECT value FROM json_each(?)'
+        id_ph = 'SELECT value FROM json_each(?)'
+        k_ph = 'SELECT value FROM json_each(?)'
+        # Group by (from_anchor_id, target_kind, rel_type) -> distinct target node ids + tables
+        grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f'SELECT anchor_id, target_id, target_kind, rel_type, source_tables_json FROM ('
+                f'  SELECT e.src_id AS anchor_id, e.dst_id AS target_id, n.kind AS target_kind, '
+                f'         e.rel_type, e.source_tables_json '
+                f'  FROM kg_edges e JOIN kg_nodes n ON n.node_id = e.dst_id '
+                f'  WHERE e.src_id IN ({id_ph}) AND e.src_id != e.dst_id AND n.kind IN ({k_ph}) '
+                f'    AND e.scope_ref IN ({sc_ph}) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
+                f'  UNION ALL '
+                f'  SELECT e.dst_id AS anchor_id, e.src_id AS target_id, n.kind AS target_kind, '
+                f'         e.rel_type, e.source_tables_json '
+                f'  FROM kg_edges e JOIN kg_nodes n ON n.node_id = e.src_id '
+                f'  WHERE e.dst_id IN ({id_ph}) AND e.src_id != e.dst_id AND n.kind IN ({k_ph}) '
+                f'    AND e.scope_ref IN ({sc_ph}) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
+                f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
+                f') ORDER BY anchor_id, target_kind, rel_type, target_id',
+                [id_json, k_json, sc_json, sc_json, sc_json, id_json, k_json, sc_json, sc_json, sc_json],
+            )
+            for row in rows:
+                key = (row['anchor_id'], row['target_kind'], row['rel_type'])
+                bucket = grouped.setdefault(key, {'node_ids': [], 'seen': set(), 'tables': set()})
+                tid = row['target_id']
+                if tid not in bucket['seen']:
+                    bucket['seen'].add(tid)
+                    bucket['node_ids'].append(tid)
+                bucket['tables'].update(json.loads(row['source_tables_json']))
+        if not grouped:
+            return []
+        sample_node_ids = {
+            nid for bucket in grouped.values() for nid in bucket['node_ids'][:sample_limit]
+        }
+        loaded_samples = self.load_authorized_nodes(sample_node_ids, scopes=scope_list) if sample_node_ids else {}
+        results: list[dict[str, Any]] = []
+        for (anchor_id, target_kind, rel_type), bucket in sorted(
+            grouped.items(), key=lambda kv: (-len(kv[1]['node_ids']), kv[0])
+        ):
+            samples = []
+            for nid in bucket['node_ids'][:sample_limit]:
+                meta = loaded_samples.get(nid)
+                if not meta:
+                    continue
+                samples.append({
+                    'id': nid,
+                    'name': meta.get('display_name') or nid,
+                    'kind': meta['kind'],
+                    'identity': meta.get('identity') or {},
+                })
+            results.append({
+                'from_entity': anchor_id,
+                'target_kind': target_kind,
+                'relation': rel_type,
+                'total_count': len(bucket['node_ids']),
+                'samples': samples,
+                'source_tables': sorted(bucket['tables']),
+            })
+        return results
 
     def sample_neighbors_by_kind(
         self,

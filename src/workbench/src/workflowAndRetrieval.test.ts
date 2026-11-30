@@ -912,52 +912,120 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     expect(config.workflow?.merge_nodes?.[0]?.merge_policy).toBeUndefined()
   })
 
-  it('语义子图模式支持短/长问句剪枝、可视化画布、关联表卡片及试写 SQL', async () => {
+  it('语义子图模式支持多候选子图切换、中文逻辑解读、层级展开、数据落点开关与调试区折叠', async () => {
     vectorizedState = { ...vectorizedState, vectorized: true, status: 'vectorized' }
     retrievalFixture = {
-      query: '亚太ssd今年收入',
+      query: '中国区各代表处分销收入及增长',
       scopes: ['public'],
+      include_data_bindings: true,
+      narrative: '本次定位到核心实体：「收入」（报表项指标，编码 report_item_code=revenue）、「中国地区部」（地区部，编码 region_code=CN）、「分销」（渠道产品维度）。',
+      yaml_context: 'query: 中国区各代表处分销收入及增长\nsubgraphs:\n  - rank: 1\n',
+      markdown_context: '# 语义子图上下文：中国区各代表处分销收入及增长',
       slots: [
-        { surface: '亚太', source: 'subgraph_slot', candidates: [{ node_id: 'n_apac', kind: 'region', display_name: '亚太地区部', rrf_score: 0.91, vec_rank: 1, vec_score: 0.84, lex_rank: 1, match_type: 'exact' }] },
-        { surface: 'ssd', source: 'subgraph_slot', candidates: [{ node_id: 'n_ssd', kind: 'product', display_name: 'SSD 部件', rrf_score: 0.88, vec_rank: 1, vec_score: 0.78, lex_rank: 1, match_type: 'exact' }] },
-        { surface: '收入', source: 'subgraph_slot', candidates: [{ node_id: 'n_rev', kind: 'report_item', display_name: '收入', rrf_score: 0.95, vec_rank: 1, vec_score: 0.92, lex_rank: 1, match_type: 'exact' }] },
+        { surface: '中国区', source: 'subgraph_slot', candidates: [{ node_id: 'n_cn', kind: 'region', display_name: '中国地区部', rrf_score: 0.92, vec_rank: 1, vec_score: 0.85, lex_rank: 1, match_type: 'prefix' }] },
+        { surface: '分销', source: 'subgraph_slot', candidates: [{ node_id: 'n_dist_ch', kind: 'ch_product3', display_name: '分销', rrf_score: 0.90, vec_rank: 1, vec_score: 0.84, lex_rank: 1, match_type: 'exact_name' }] },
+        { surface: '收入', source: 'subgraph_slot', candidates: [{ node_id: 'n_rev', kind: 'report_item', display_name: '收入', rrf_score: 0.95, vec_rank: 1, vec_score: 0.92, lex_rank: 1, match_type: 'exact_name' }] },
       ],
       nodes: [
-        { id: 'n_apac', kind: 'region', display_name: '亚太地区部', is_seed: true, is_bridge: false, matched_slots: ['亚太'], identity: { region_code: 'APAC' } },
+        { id: 'n_cn', kind: 'region', display_name: '中国地区部', is_seed: true, is_bridge: false, matched_slots: ['中国区'], identity: { region_code: 'CN' } },
         { id: 'n_rev', kind: 'report_item', display_name: '收入', is_seed: true, is_bridge: true, matched_slots: ['收入'], identity: { report_item_code: 'revenue' } },
-        { id: 'n_ssd', kind: 'product', display_name: 'SSD 部件', is_seed: true, is_bridge: false, matched_slots: ['ssd'], identity: { prod_code: 'SSD_01' } },
+        { id: 'n_dist_ch', kind: 'ch_product3', display_name: '分销', is_seed: true, is_bridge: false, matched_slots: ['分销'], identity: { ch_prod_code: 'DIST_CH' } },
       ],
       edges: [
-        { id: 'e1', source: 'n_apac', target: 'n_rev', relation: 'region_report_item', observations: [] },
-        { id: 'e2', source: 'n_ssd', target: 'n_rev', relation: 'product_report_item', observations: [] },
+        { id: 'e1', source: 'n_cn', target: 'n_rev', relation: 'report_item_by_region', observations: [] },
+        { id: 'e2', source: 'n_dist_ch', target: 'n_rev', relation: 'report_item_by_ch_product3', observations: [] },
       ],
-      bridge_nodes: [
-        { node_id: 'n_rev', kind: 'report_item', display_name: '收入', bridge_role: 'connector', matched_slots: ['亚太', 'ssd', '收入'] },
-      ],
-      connected_components: [['n_apac', 'n_rev', 'n_ssd']],
-      subgraph: {
-        connectivity: 'full',
-        pruned: true,
-        query_modifiers: ['今年'],
-        requested_kinds: [],
-        connected_slots: ['亚太', 'ssd', '收入'],
-        unconnected_slots: [],
-        selected_anchors: { 亚太: 'n_apac', ssd: 'n_ssd', 收入: 'n_rev' },
-        bridge_hops: 2,
-      },
-      related_tables: [
+      bridge_nodes: [],
+      connected_components: [['n_cn', 'n_rev', 'n_dist_ch']],
+      subgraphs: [
         {
-          table: 'gauss.dm_fin.income_adv_f',
-          covered_slots: ['亚太', 'ssd', '收入'],
-          relations: ['region_report_item', 'product_report_item'],
-          key_columns: ['metriccode', 'prod_code', 'region_code'],
-          property_columns: ['period_month', 'year'],
-          node_count: 3,
-          edge_count: 2,
+          rank: 1,
+          label: '推荐主子图',
+          difference_note: '推荐方案：将「分销」按【渠道产品维度(ch_product3)】解释',
+          connectivity: 'full',
+          narrative: '本次定位到核心实体：「收入」（报表项指标，编码 report_item_code=revenue）、「中国地区部」（地区部，编码 region_code=CN）、「分销」（渠道产品维度）。',
+          selected_anchors: { 中国区: 'n_cn', 分销: 'n_dist_ch', 收入: 'n_rev' },
+          connected_slots: ['中国区', '分销', '收入'],
+          unconnected_slots: [],
+          entities: [
+            { id: 'n_rev', name: '收入', kind: 'report_item', kind_label: '报表项指标', identity: { report_item_code: 'revenue' }, role: 'anchor', matched_slots: ['收入'] },
+            { id: 'n_cn', name: '中国地区部', kind: 'region', kind_label: '地区部', identity: { region_code: 'CN' }, role: 'anchor', matched_slots: ['中国区'] },
+            { id: 'n_dist_ch', name: '分销', kind: 'ch_product3', kind_label: '渠道产品维度', identity: { ch_prod_code: 'DIST_CH' }, role: 'anchor', matched_slots: ['分销'] },
+          ],
+          relations: [
+            { id: 'e1', source: 'n_cn', source_name: '中国地区部', relation: 'report_item_by_region', relation_label: '按地区部统计报表项', target: 'n_rev', target_name: '收入' },
+            { id: 'e2', source: 'n_dist_ch', source_name: '分销', relation: 'report_item_by_ch_product3', relation_label: '按渠道产品维度统计报表项', target: 'n_rev', target_name: '收入' },
+          ],
+          hierarchy_expansions: [
+            {
+              from_entity: 'n_cn', from_name: '中国地区部', from_kind: 'region',
+              relation: 'region_has_repoffice', relation_label: '地区部下辖代表处',
+              target_kind: 'repoffice', target_kind_label: '代表处', total_count: 3,
+              samples: [{ id: 'n_bj', name: '北京代表处', identity: { repoffice_code: 'BJ' } }],
+            },
+          ],
+          gaps: { modifiers: ['及增长'], unresolved_terms: [], unconnected_slots: [], approximate_matches: [] },
+          data_bindings: [
+            {
+              table: 'gauss.dm_fin.income_adv_f',
+              covered_slots: ['中国区', '分销', '收入'],
+              coverage: '3/3',
+              single_table_sufficient: true,
+              filter_bindings: [
+                { slot: '收入', entity: '收入', kind: 'report_item', kind_label: '报表项指标', columns: ['metriccode'], values: { metriccode: 'revenue' }, label_column: 'metriccnname' },
+              ],
+              relations: ['report_item_by_region', 'report_item_by_ch_product3'],
+              relation_labels: ['按地区部统计报表项', '按渠道产品维度统计报表项'],
+              key_columns: ['metriccode', 'region_code', 'ch_prod_code'],
+              property_columns: ['period_month', 'year'],
+              node_count: 3,
+              edge_count: 2,
+            },
+          ],
+        },
+        {
+          rank: 2,
+          label: '备选子图 2',
+          difference_note: '将「分销」按【三产赛道维度(track_type)】解释',
+          connectivity: 'full',
+          narrative: '备选解读：将「分销」解释为三产赛道维度并落在 track_adv_f。',
+          selected_anchors: { 中国区: 'n_cn', 分销: 'n_dist_trk', 收入: 'n_rev' },
+          connected_slots: ['中国区', '分销', '收入'],
+          unconnected_slots: [],
+          entities: [
+            { id: 'n_rev', name: '收入', kind: 'report_item', kind_label: '报表项指标', identity: { report_item_code: 'revenue' }, role: 'anchor', matched_slots: ['收入'] },
+            { id: 'n_dist_trk', name: '分销', kind: 'track_type', kind_label: '三产赛道维度', identity: { track_code: 'DIST_TRK' }, role: 'anchor', matched_slots: ['分销'] },
+          ],
+          relations: [
+            { id: 'e3', source: 'n_dist_trk', source_name: '分销', relation: 'report_item_by_track_type', relation_label: '按三产赛道维度统计报表项', target: 'n_rev', target_name: '收入' },
+          ],
+          hierarchy_expansions: [],
+          gaps: { modifiers: ['及增长'], unresolved_terms: [], unconnected_slots: [], approximate_matches: [] },
+          data_bindings: [
+            {
+              table: 'gauss.dm_fin.track_adv_f',
+              covered_slots: ['分销', '收入'],
+              coverage: '2/3',
+              single_table_sufficient: false,
+              filter_bindings: [{ slot: '分销', entity: '分销', kind: 'track_type', kind_label: '三产赛道维度', columns: ['track_code'], values: { track_code: 'DIST_TRK' } }],
+              relations: ['report_item_by_track_type'],
+              relation_labels: ['按三产赛道维度统计报表项'],
+              key_columns: ['metriccode', 'track_code'],
+              property_columns: [],
+              node_count: 2,
+              edge_count: 1,
+            },
+          ],
         },
       ],
-      agent_context: { subgraph: { connectivity: 'full' }, related_tables: [{ table: 'gauss.dm_fin.income_adv_f' }] },
-      sql_preview: { status: 'generated', sql: 'SELECT SUM(amt) FROM dm_fin.income_adv_f WHERE year = 2026' },
+      subgraph: {
+        connectivity: 'full', pruned: true, query_modifiers: ['及增长'],
+        requested_kinds: ['repoffice'], connected_slots: ['中国区', '分销', '收入'],
+        unconnected_slots: [], selected_anchors: { 中国区: 'n_cn', 分销: 'n_dist_ch', 收入: 'n_rev' }, candidate_count: 2,
+      },
+      related_tables: [],
+      agent_context: { subgraph: { connectivity: 'full' } },
+      sql_preview: { status: 'generated', sql: 'SELECT SUM(amt) FROM dm_fin.income_adv_f WHERE metriccode = \'revenue\'' },
     }
 
     await mountReady()
@@ -969,30 +1037,49 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     button('语义子图').click()
     await nextTick()
     const query = root.querySelector<HTMLTextAreaElement>('#retrieval-query')!
-    query.value = '亚太ssd今年收入'
+    query.value = '中国区各代表处分销收入及增长'
     query.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
 
     button('召回并试写 SQL').click()
-    await vi.waitFor(() => expect(root.querySelector('.related-tables-section')).not.toBeNull())
+    await vi.waitFor(() => expect(root.querySelector('.narrative-box')).not.toBeNull())
 
     const lastReq = requests.filter(r => r.url.includes('/retrieval/query')).at(-1)!
     expect(lastReq.url).toContain('sql_preview=true')
     expect(JSON.parse(lastReq.body!)).toMatchObject({
       mode: 'subgraph',
-      query: '亚太ssd今年收入',
+      query: '中国区各代表处分销收入及增长',
       method: 'hybrid',
       max_depth: 3,
+      max_subgraphs: 3,
+      include_data_bindings: true,
     })
 
-    expect(root.textContent).toContain('全连通子图')
-    expect(root.textContent).toContain('修饰/时间词：今年')
-    expect(root.querySelector('.related-tables-section')?.textContent).toContain('gauss.dm_fin.income_adv_f')
-    expect(root.querySelector('.related-tables-section')?.textContent).toContain('period_month')
-    expect(root.querySelector('.subgraph-visual-panel')).not.toBeNull()
+    expect(root.querySelector('.narrative-box')?.textContent).toContain('report_item_code=revenue')
+    expect(root.querySelector('[aria-label="层级与维度展开"]')?.textContent).toContain('北京代表处')
+    expect(root.querySelector('.related-tables-section')?.textContent).toContain('单表可出数')
+    expect(root.querySelector('.related-tables-section')?.textContent).toContain('metriccode = "revenue"')
     expect(root.querySelectorAll('.subgraph-visual-panel .graph-node.seed')).toHaveLength(3)
-    expect(root.querySelectorAll('.subgraph-visual-panel .graph-node.bridge')).toHaveLength(1)
+    expect(root.querySelector<HTMLDetailsElement>('.debug-drawer')?.open).toBe(false)
     expect(root.querySelector('.sql-preview code')?.textContent).toContain('income_adv_f')
+
+    // 切换到备选子图 2 后，解读、画布和数据落点同步切换
+    const tabs = root.querySelectorAll<HTMLButtonElement>('.candidate-switcher button')
+    expect(tabs).toHaveLength(2)
+    tabs[1]!.click()
+    await nextTick()
+    expect(root.querySelector('.narrative-box')?.textContent).toContain('track_adv_f')
+    expect(root.querySelector('.related-tables-section')?.textContent).toContain('gauss.dm_fin.track_adv_f')
+    expect(root.querySelectorAll('.subgraph-visual-panel .graph-node.seed')).toHaveLength(2)
+
+    // 取消勾选“同时返回数据落点”后发送 include_data_bindings: false
+    const toggle = root.querySelector<HTMLInputElement>('#subgraph-data-bindings')!
+    toggle.checked = false
+    toggle.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    button('检索').click()
+    await vi.waitFor(() => expect(requests.filter(r => r.url.includes('/retrieval/query'))).toHaveLength(2))
+    expect(JSON.parse(requests.filter(r => r.url.includes('/retrieval/query')).at(-1)!.body!).include_data_bindings).toBe(false)
   })
 
 })

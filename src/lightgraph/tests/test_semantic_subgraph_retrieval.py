@@ -420,7 +420,219 @@ def test_pruned_semantic_subgraph_web_api_exposes_agent_context_and_related_tabl
         body = resp.json()
         assert body['subgraph']['connectivity'] == 'full'
         assert {n['id'] for n in body['nodes']} == {'n_hubei_ebg', 'n_cash_gauss'}
+        assert body['subgraphs'] and body['narrative'] and body['yaml_context'] and body['markdown_context']
+        assert body['subgraphs'][0]['data_bindings'][0]['filter_bindings']
         assert body['related_tables'][0]['table'] == 'gauss.dm_fin.target_region_adv_f'
         assert body['agent_context']['subgraph']['connectivity'] == 'full'
         assert body['agent_context']['related_tables'][0]['table'] == 'gauss.dm_fin.target_region_adv_f'
+
+
+def test_deliverable_context_pack_topk_hierarchy_drilldown_def_stripping_q97_and_q88(tmp_path):
+    """Verify: (1) __def_<hash> stripped everywhere + Chinese relation labels, (2) '各代表处' grouped
+    hierarchy_expansions without picking bogus '日本代表处', (3) Top-K genuinely distinct candidate
+    subgraphs for ambiguous '分销' across axes with difference_note, (4) include_data_bindings=False
+    logic-only projection, (5) Q#97 same-kind anchor relevance priority over lower-score distractor,
+    (6) Q#88 weak-vector noise rejection + single-batch embedding call."""
+    import numpy as np
+    import yaml
+    from lightgraph.retrieval.agent_context import agent_context
+
+    class _CountingEmbedder:
+        def __init__(self):
+            self.dim = 12
+            self.calls = 0
+
+        def _vec(self, text: str) -> np.ndarray:
+            t = text.lower()
+            v = np.zeros(self.dim, dtype=np.float32)
+            # Semantic axes
+            if any(w in t for w in ('中国', 'cn', 'china')):
+                v[0] = 1.0
+            if any(w in t for w in ('西青',)):
+                v[0] = 0.60; v[1] = 0.80  # cosine ~0.60 with 中国
+            if any(w in t for w in ('亚太', 'apac')):
+                v[2] = 1.0
+            if any(w in t for w in ('闪存', 'flash')):
+                v[3] = 1.0
+            if any(w in t for w in ('收入', 'revenue')):
+                v[4] = 1.0
+            if any(w in t for w in ('分销', 'dist')):
+                v[5] = 1.0
+            if any(w in t for w in ('代表处', '北京', '江苏', '广东', '日本')):
+                v[6] = 1.0
+            if any(w in t for w in ('kelvin',)):
+                v[7] = 0.55; v[8] = 0.835
+            if any(w in t for w in ('是谁',)):
+                v[7] = 1.0  # cosine 0.55 with KelvinV -> must be rejected by 0.65 gate!
+            if any(w in t for w in ('外币折算',)):
+                v[9] = 0.54; v[10] = 0.84
+            if any(w in t for w in ('差距', '二类')):
+                v[9] = 1.0  # cosine 0.54 -> must be rejected!
+            n = float(np.linalg.norm(v))
+            if n == 0.0:
+                v[-1] = 1.0
+                return v
+            return v / n
+
+        def embed(self, texts):
+            self.calls += 1
+            return np.stack([self._vec(t) for t in texts])
+
+        def embed_queries(self, texts):
+            return self.embed(texts)
+
+    def _node(nid, kind, code_key, code_val, label, tbl, key_col, label_col, props=None):
+        return {
+            'id': nid,
+            'type': kind,
+            'identity': {code_key: code_val},
+            'identity_types': {code_key: 'text'},
+            'supports': [{
+                'scope_ref': 'public',
+                'label': label,
+                'properties': props or {},
+                'provenance': {
+                    'source': {'source_id': 'gauss', 'schema': 'dm_fin', 'table': tbl},
+                    'key_columns': [key_col],
+                    'label_column': label_col,
+                    'property_columns': {k: k for k in (props or {})},
+                },
+            }],
+        }
+
+    def _edge(eid, rel, src, dst, tbl, skey, tkey):
+        return {
+            'id': eid,
+            'type': rel,
+            'source': src,
+            'target': dst,
+            'supports': [{
+                'scope_ref': 'public',
+                'properties': {},
+                'provenance': {
+                    'source': {'source_id': 'gauss', 'schema': 'dm_fin', 'table': tbl},
+                    'source_key_columns': [skey],
+                    'target_key_columns': [tkey],
+                },
+            }],
+        }
+
+    def_hash = '5a51ed4a1966214930b91547ce746bbf'
+    graph = {
+        'support_visibility_version': 1,
+        'definitions': {
+            'entities': [
+                {'type': 'report_item', 'key_names': ['report_item_code'], 'description': '报表项指标'},
+                {'type': 'region', 'key_names': ['region_code'], 'description': '地区部'},
+                {'type': 'repoffice', 'key_names': ['repoffice_code'], 'description': '代表处'},
+                {'type': 'ebg_speedway', 'key_names': ['speedway_code'], 'description': '赛道片区'},
+                {'type': 'product', 'key_names': ['prod_code'], 'description': '产品'},
+                {'type': 'ch_product3', 'key_names': ['ch_prod_code'], 'description': '渠道产品维度'},
+                {'type': 'track_type', 'key_names': ['track_code'], 'description': '三产赛道维度'},
+                {'type': 'person', 'key_names': ['person_code'], 'description': '人员'},
+            ],
+            'relations': [
+                {'type': 'report_item_by_region', 'source_type': 'region', 'target_type': 'report_item', 'description': '按地区部统计报表项'},
+                {'type': f'report_item_by_track_type__def_{def_hash}', 'source_type': 'track_type', 'target_type': 'report_item', 'description': '按三产赛道维度统计报表项'},
+                {'type': f'report_item_by_ch_product3__def_{def_hash}', 'source_type': 'ch_product3', 'target_type': 'report_item', 'description': '按渠道产品维度统计报表项'},
+                {'type': 'region_has_repoffice', 'source_type': 'region', 'target_type': 'repoffice', 'description': '地区部下辖代表处'},
+            ],
+        },
+        'nodes': [
+            _node('n_rev', 'report_item', 'report_item_code', 'revenue', '收入', 'income_adv_f', 'metriccode', 'metriccnname', {'year': ['2026']}),
+            _node('n_cn', 'region', 'region_code', 'CN', '中国地区部', 'income_adv_f', 'region_code', 'region_name'),
+            _node('n_apac', 'region', 'region_code', 'APAC', '亚太地区部', 'income_adv_f', 'region_code', 'region_name'),
+            _node('n_xiqing', 'ebg_speedway', 'speedway_code', 'XQ', '西青区', 'income_adv_f', 'speedway_code', 'speedway_name'),
+            _node('n_flash', 'product', 'prod_code', 'FLASH', '闪存存储', 'income_adv_f', 'prod_code', 'prod_name'),
+            _node('n_dist_ch', 'ch_product3', 'ch_prod_code', 'DIST_CH', '分销', 'income_adv_f', 'ch_prod_code', 'ch_prod_name'),
+            _node('n_dist_trk', 'track_type', 'track_code', 'DIST_TRK', '分销', 'track_adv_f', 'track_code', 'track_name'),
+            _node('n_rep_bj', 'repoffice', 'repoffice_code', 'BJ', '北京代表处', 'org_dim', 'repoffice_code', 'repoffice_name'),
+            _node('n_rep_js', 'repoffice', 'repoffice_code', 'JS', '江苏代表处', 'org_dim', 'repoffice_code', 'repoffice_name'),
+            _node('n_rep_gd', 'repoffice', 'repoffice_code', 'GD', '广东代表处', 'org_dim', 'repoffice_code', 'repoffice_name'),
+            _node('n_rep_jp', 'repoffice', 'repoffice_code', 'JP', '日本代表处', 'org_dim', 'repoffice_code', 'repoffice_name'),
+            _node('n_kelvin', 'person', 'person_code', 'P_KV', 'KelvinV', 'staff_dim', 'person_code', 'staff_name'),
+            _node('n_fx', 'report_item', 'report_item_code', 'fx_diff', '外币折算差异', 'fx_f', 'metriccode', 'metriccnname'),
+        ],
+        'edges': [
+            _edge('e_cn_rev', 'report_item_by_region', 'n_cn', 'n_rev', 'income_adv_f', 'region_code', 'metriccode'),
+            _edge('e_apac_rev', 'report_item_by_region', 'n_apac', 'n_rev', 'income_adv_f', 'region_code', 'metriccode'),
+            _edge('e_xq_rev', 'report_item_by_speedway', 'n_xiqing', 'n_rev', 'income_adv_f', 'speedway_code', 'metriccode'),
+            _edge('e_fl_rev', 'report_item_by_product', 'n_flash', 'n_rev', 'income_adv_f', 'prod_code', 'metriccode'),
+            _edge('e_dch_rev', f'report_item_by_ch_product3__def_{def_hash}', 'n_dist_ch', 'n_rev', 'income_adv_f', 'ch_prod_code', 'metriccode'),
+            _edge('e_dtrk_rev', f'report_item_by_track_type__def_{def_hash}', 'n_dist_trk', 'n_rev', 'track_adv_f', 'track_code', 'metriccode'),
+            _edge('e_cn_bj', 'region_has_repoffice', 'n_cn', 'n_rep_bj', 'org_dim', 'region_code', 'repoffice_code'),
+            _edge('e_cn_js', 'region_has_repoffice', 'n_cn', 'n_rep_js', 'org_dim', 'region_code', 'repoffice_code'),
+            _edge('e_cn_gd', 'region_has_repoffice', 'n_cn', 'n_rep_gd', 'org_dim', 'region_code', 'repoffice_code'),
+            _edge('e_apac_jp', 'region_has_repoffice', 'n_apac', 'n_rep_jp', 'org_dim', 'region_code', 'repoffice_code'),
+        ],
+    }
+    embedder = _CountingEmbedder()
+    sync_graph_to_retrieval(graph, tmp_path, embedder=embedder)
+    retriever = SubgraphRetriever(tmp_path, embedder=embedder)
+
+    # 1) Q#123: Top-K candidate subgraphs + grouped '各代表处' hierarchy expansion + __def_ stripped everywhere!
+    embedder.calls = 0
+    q123 = RetrieveSubgraphRequest(mode='subgraph', query='中国区各代表处分销收入及增长', max_subgraphs=3).run(retriever, ['public'])
+    assert embedder.calls == 1, f'Expected single batched embed call, got {embedder.calls}'
+    assert len(q123['subgraphs']) == 2
+    alt_kinds = {
+        next(e['kind'] for e in sg['entities'] if e['name'] == '分销')
+        for sg in q123['subgraphs']
+    }
+    assert alt_kinds == {'ch_product3', 'track_type'}
+    assert q123['subgraphs'][1]['difference_note']
+    # No __def_ suffix leaked in subgraphs, narrative, YAML, or Markdown!
+    assert '__def_' not in q123['yaml_context']
+    assert '__def_' not in q123['markdown_context']
+    assert '__def_' not in q123['narrative']
+    for sg in q123['subgraphs']:
+        assert all('__def_' not in r['relation'] for r in sg['relations'])
+    # Valid minimal YAML!
+    parsed_yaml = yaml.safe_load(q123['yaml_context'])
+    assert parsed_yaml['query'] == '中国区各代表处分销收入及增长'
+    assert len(parsed_yaml['subgraphs']) == 2
+    # Grouped hierarchy_expansions from 中国地区部 -> 3 Chinese repoffices (NOT 日本代表处!).
+    exps = q123['subgraphs'][0]['hierarchy_expansions']
+    assert len(exps) == 1
+    assert exps[0]['from_name'] == '中国地区部'
+    assert exps[0]['target_kind'] == 'repoffice'
+    assert exps[0]['total_count'] == 3
+    sample_names = {s['name'] for s in exps[0]['samples']}
+    assert sample_names == {'北京代表处', '江苏代表处', '广东代表处'}
+    assert 'n_rep_jp' not in {n['id'] for n in q123['nodes']}
+    # Exact column=value filter bindings present!
+    top_tbl = q123['subgraphs'][0]['data_bindings'][0]
+    assert top_tbl['table'] == 'gauss.dm_fin.income_adv_f'
+    assert top_tbl['single_table_sufficient'] is True
+    filter_vals = {fb['entity']: fb['values'] for fb in top_tbl['filter_bindings']}
+    assert filter_vals['收入'] == {'metriccode': 'revenue'}
+    assert filter_vals['中国地区部'] == {'region_code': 'CN'}
+
+    # 2) Logic-only flag: include_data_bindings=False strips physical tables from subgraph, YAML, Markdown, and agent_context!
+    logic_only = RetrieveSubgraphRequest(
+        mode='subgraph', query='中国区各代表处分销收入及增长', include_data_bindings=False,
+    ).run(retriever, ['public'])
+    assert logic_only['related_tables'] == []
+    assert all('data_bindings' not in sg for sg in logic_only['subgraphs'])
+    assert 'income_adv_f' not in logic_only['yaml_context']
+    assert 'income_adv_f' not in logic_only['markdown_context']
+    ctx_logic = agent_context(logic_only)
+    assert ctx_logic['bindings'] == []
+    assert 'related_tables' not in ctx_logic
+    assert ctx_logic['subgraphs'] and ctx_logic['narrative']
+
+    # 3) Q#97: Same-kind multi-region query picks 中国地区部 (NOT low-score 西青区!).
+    q97 = RetrieveSubgraphRequest(mode='subgraph', query='截止2026年5月，中国区和亚太地区部闪存存储收入').run(retriever, ['public'])
+    q97_ids = {n['id'] for n in q97['nodes']}
+    assert {'n_cn', 'n_apac', 'n_flash', 'n_rev'} <= q97_ids
+    assert 'n_xiqing' not in q97_ids
+
+    # 4) Q#88: Weak-vector noise chunks ('是谁', '差距多少', '二类') rejected instead of returning KelvinV / 外币折算差异!
+    q88 = RetrieveSubgraphRequest(mode='subgraph', query='中国地区部二类收入做的最好的是谁，差距多少').run(retriever, ['public'])
+    q88_ids = {n['id'] for n in q88['nodes']}
+    assert {'n_cn', 'n_rev'} <= q88_ids
+    assert 'n_kelvin' not in q88_ids
+    assert 'n_fx' not in q88_ids
+    assert '二类' in q88['subgraph']['unresolved_terms']
+
 

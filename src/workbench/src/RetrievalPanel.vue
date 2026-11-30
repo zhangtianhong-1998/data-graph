@@ -7,6 +7,7 @@ import PropertyTable from './PropertyTable.vue'
 import RetrievalIndexControls from './RetrievalIndexControls.vue'
 import TechnicalDetails from './TechnicalDetails.vue'
 import AvailableContext from './AvailableRetrievalContext.vue'
+import { stripDefinitionVariant } from './graphLabels'
 import type { AvailableRetrievalContext, BusinessContext, FactContext, EmbeddingConfig, Graph, RetrievalStatusResponse } from './types'
 
 type Observation = { business_context?: FactContext; properties?: Record<string, unknown>; evidence_refs?: string[]; source_tables?: string[] }
@@ -122,21 +123,99 @@ interface RetrievalQueryResponse {
     path_groups?: Array<{ business_context: FactContext; context_status: string; paths_by_slot: Record<string, PathStep[]> }>
   }>
   connected_components: string[][]
+  include_data_bindings?: boolean
+  narrative?: string
+  markdown_context?: string
+  yaml_context?: string
+  subgraphs?: Array<{
+    rank: number
+    label: string
+    difference_note?: string
+    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty'
+    narrative: string
+    selected_anchors: Record<string, string>
+    connected_slots: string[]
+    unconnected_slots: string[]
+    entities: Array<{
+      id: string
+      name: string
+      kind: string
+      kind_label: string
+      identity: Record<string, unknown>
+      role: 'anchor' | 'bridge' | 'expansion'
+      matched_slots: string[]
+      match_confidence?: string
+      description?: string
+    }>
+    relations: Array<{
+      id: string
+      source: string
+      source_name: string
+      relation: string
+      relation_label: string
+      target: string
+      target_name: string
+    }>
+    hierarchy_expansions?: Array<{
+      from_entity: string
+      from_name: string
+      from_kind: string
+      relation: string
+      relation_label: string
+      target_kind: string
+      target_kind_label: string
+      total_count: number
+      samples: Array<{ id: string; name: string; kind?: string; identity?: Record<string, unknown> }>
+    }>
+    gaps?: {
+      modifiers: string[]
+      unresolved_terms: string[]
+      unconnected_slots: string[]
+      approximate_matches: Array<{ slot: string; matched_entity: string; kind: string; score: number }>
+    }
+    data_bindings?: Array<{
+      table: string
+      covered_slots: string[]
+      coverage: string
+      single_table_sufficient: boolean
+      filter_bindings: Array<{
+        slot: string
+        entity: string
+        kind: string
+        kind_label: string
+        columns: string[]
+        values: Record<string, unknown>
+        label_column?: string
+      }>
+      relations: string[]
+      relation_labels?: string[]
+      key_columns: string[]
+      property_columns: string[]
+      node_count: number
+      edge_count: number
+    }>
+  }>
   subgraph?: {
     connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty'
     pruned: boolean
     query_modifiers: string[]
+    unresolved_terms?: string[]
     requested_kinds: string[]
     connected_slots: string[]
     unconnected_slots: string[]
     selected_anchors: Record<string, string>
-    bridge_hops: number
+    candidate_count?: number
+    bridge_hops?: number
     hub_degree_limit?: number
   }
   related_tables?: Array<{
     table: string
     covered_slots: string[]
+    coverage?: string
+    single_table_sufficient?: boolean
+    filter_bindings?: Array<{ slot: string; entity: string; kind: string; kind_label?: string; columns: string[]; values: Record<string, unknown>; label_column?: string }>
     relations: string[]
+    relation_labels?: string[]
     key_columns: string[]
     property_columns: string[]
     node_count: number
@@ -163,6 +242,10 @@ const businessContext = ref<BusinessContext | null>(null)
 const queryKind = ref<'question' | 'subgraph' | 'hierarchy' | 'atomic'>('question')
 const atomicOpen = computed(() => queryKind.value === 'atomic')
 const subgraphMaxDepth = ref(3)
+const subgraphMaxCandidates = ref(3)
+const includeDataBindings = ref(true)
+const activeSubgraphIndex = ref(0)
+const copiedFormat = ref('')
 const hierarchyDirection = ref<'children' | 'parents'>('children')
 const hierarchyInput = ref<'query' | 'node_id'>('query')
 const anchorText = ref('')
@@ -206,6 +289,8 @@ function clearResult() {
   working.value = false
   panelError.value = ''
   result.value = null
+  activeSubgraphIndex.value = 0
+  copiedFormat.value = ''
 }
 onUnmounted(clearResult)
 watch([businessContext, queryKind, hierarchyDirection, hierarchyInput, mode, seedInput, () => props.status?.generation, () => props.status?.status], clearResult)
@@ -255,13 +340,52 @@ const connectivityLabels: Record<string, { text: string; tone: string }> = {
   disconnected: { text: '未连通（独立锚点）', tone: 'amber' },
   empty: { text: '未命中锚点', tone: '' },
 }
-const subgraphVisualGraph = computed<Graph | null>(() => {
+const roleLabels: Record<string, { text: string; tone: string }> = {
+  anchor: { text: '锚点', tone: 'blue' },
+  bridge: { text: '桥接', tone: 'amber' },
+  expansion: { text: '示例', tone: '' },
+}
+const isSubgraphPack = computed(() => Boolean(result.value?.subgraphs?.length))
+const activeSubgraph = computed(() => {
+  const list = result.value?.subgraphs || []
+  if (!list.length) return null
+  return list[Math.min(activeSubgraphIndex.value, list.length - 1)] || list[0]
+})
+const formatIdentity = (identity?: Record<string, unknown>) =>
+  Object.entries(identity || {}).filter(([, v]) => v !== null && v !== undefined && v !== '').map(([k, v]) => `${k}=${String(v)}`).join(' · ')
+const activeSubgraphVisualGraph = computed<Graph | null>(() => {
+  const sg = activeSubgraph.value
+  if (sg && sg.entities.length) {
+    const entityDefs = [...new Map(sg.entities.map(e => [e.kind, { name: e.kind, display_label: e.kind_label }])).values()]
+    const relationDefs = [...new Map(sg.relations.map(r => [r.relation, { name: r.relation, display_label: r.relation_label }])).values()]
+    return {
+      display_schema: { entity_types: entityDefs, relations: relationDefs },
+      nodes: sg.entities.map(e => ({
+        id: e.id,
+        label: e.name,
+        kind: e.kind,
+        status: 'accepted',
+        identity: e.identity,
+        is_seed: e.role === 'anchor',
+        is_bridge: e.role === 'bridge',
+        matched_slots: e.matched_slots,
+        properties: e.description ? { description: [e.description] } : {},
+      })),
+      edges: sg.relations.map(r => ({
+        id: r.id,
+        source: r.source,
+        target: r.target,
+        relation: r.relation,
+        status: 'accepted',
+      })),
+    }
+  }
   if (!showMainGraph.value || !result.value?.nodes.length) return null
   return {
     nodes: result.value.nodes.map(n => ({
       id: n.id,
       label: n.display_name || n.chinese_name || n.id,
-      kind: n.kind,
+      kind: stripDefinitionVariant(n.kind),
       status: 'accepted',
       identity: n.identity,
       is_seed: n.is_seed,
@@ -277,11 +401,25 @@ const subgraphVisualGraph = computed<Graph | null>(() => {
       id: e.id,
       source: e.source,
       target: e.target,
-      relation: e.relation,
+      relation: stripDefinitionVariant(e.relation),
       status: 'accepted',
     })),
   }
 })
+async function copyContext(format: 'markdown' | 'yaml' | 'json') {
+  if (!result.value) return
+  const text = format === 'markdown'
+    ? (result.value.markdown_context || result.value.narrative || '')
+    : format === 'yaml'
+      ? (result.value.yaml_context || '')
+      : JSON.stringify({ query: result.value.query, subgraphs: result.value.subgraphs || [] }, null, 2)
+  if (!text) return
+  try {
+    await navigator.clipboard?.writeText(text)
+    copiedFormat.value = format
+    setTimeout(() => { if (copiedFormat.value === format) copiedFormat.value = '' }, 1800)
+  } catch { /* ignore clipboard errors in restricted environments */ }
+}
 
 const generatingSQL = ref(false)
 async function runQuery(withSQL = false, candidateId?: string) {
@@ -292,6 +430,8 @@ async function runQuery(withSQL = false, candidateId?: string) {
   queryController = controller
   const directionForCandidate = result.value?.hierarchy?.direction
   result.value = null
+  activeSubgraphIndex.value = 0
+  copiedFormat.value = ''
   working.value = true
   panelError.value = ''
   const project = props.projectId
@@ -308,6 +448,8 @@ async function runQuery(withSQL = false, candidateId?: string) {
       method: method.value,
       top_p_seeds: topPSeeds.value,
       max_depth: subgraphMaxDepth.value,
+      max_subgraphs: subgraphMaxCandidates.value,
+      include_data_bindings: includeDataBindings.value,
     })
   } else if (!atomicOpen.value) {
     body.query = queryText.value.trim()
@@ -385,8 +527,12 @@ async function runQuery(withSQL = false, candidateId?: string) {
           <template v-if="queryKind === 'subgraph'">
             <div class="field">
               <label for="retrieval-query">业务查询或自然语言文本</label>
-              <textarea id="retrieval-query" v-model="queryText" maxlength="4000" rows="3" required :disabled="working" placeholder="输入简短查询（如“亚太ssd今年收入”）或长段业务问题，自动抽取多实体并剪枝出最小连通子图与关联物理表"/>
+              <textarea id="retrieval-query" v-model="queryText" maxlength="4000" rows="3" required :disabled="working" placeholder="输入简短查询（如“中国区各代表处分销收入及增长”）或长段业务问题，自动抽取逻辑拓扑、层级展开与可选数据落点"/>
             </div>
+            <label class="checkbox-line">
+              <input id="subgraph-data-bindings" v-model="includeDataBindings" type="checkbox" :disabled="working"/>
+              同时返回数据落点（物理表与精确列=值过滤条件；取消勾选则仅返回逻辑拓扑）
+            </label>
             <details class="retrieval-options">
               <summary>子图剪枝参数</summary>
               <div class="retrieval-params">
@@ -395,6 +541,9 @@ async function runQuery(withSQL = false, candidateId?: string) {
                 </div>
                 <div class="field"><label for="subgraph-depth">最大桥接跳数</label>
                   <select id="subgraph-depth" v-model.number="subgraphMaxDepth" :disabled="working"><option :value="1">1 跳直连</option><option :value="2">2 跳桥接</option><option :value="3">3 跳桥接</option></select>
+                </div>
+                <div class="field"><label for="subgraph-max-candidates">最多候选子图数</label>
+                  <select id="subgraph-max-candidates" v-model.number="subgraphMaxCandidates" :disabled="working"><option :value="1">1 个（仅主推荐）</option><option :value="2">最多 2 个</option><option :value="3">最多 3 个</option></select>
                 </div>
                 <div class="field"><label for="subgraph-seeds">单槽候选数</label><input id="subgraph-seeds" v-model.number="topPSeeds" type="number" min="1" max="12" required :disabled="working"/></div>
               </div>
@@ -464,7 +613,188 @@ async function runQuery(withSQL = false, candidateId?: string) {
       </div>
     </section>
 
-    <template v-if="result">
+    <template v-if="result && isSubgraphPack && activeSubgraph">
+      <section class="panel retrieval-summary-panel subgraph-context-panel" aria-label="语义逻辑解读">
+        <div class="panel-head">
+          <div class="title-line">
+            <h2>语义逻辑解读</h2>
+            <span class="badge" :class="connectivityLabels[activeSubgraph.connectivity]?.tone || ''">{{ connectivityLabels[activeSubgraph.connectivity]?.text || activeSubgraph.connectivity }}</span>
+            <span v-if="result.include_data_bindings === false" class="badge">仅逻辑拓扑</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn small" @click="copyContext('markdown')">{{ copiedFormat === 'markdown' ? '已复制 Markdown' : '复制 Markdown' }}</button>
+            <button type="button" class="btn small" @click="copyContext('yaml')">{{ copiedFormat === 'yaml' ? '已复制 YAML' : '复制 YAML' }}</button>
+            <button type="button" class="btn small" @click="copyContext('json')">{{ copiedFormat === 'json' ? '已复制 JSON' : '复制 JSON' }}</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div v-if="(result.subgraphs?.length || 0) > 1" class="candidate-switcher" role="tablist" aria-label="候选语义子图">
+            <button
+              v-for="(sg, idx) in result.subgraphs"
+              :key="sg.rank"
+              type="button"
+              role="tab"
+              :aria-selected="activeSubgraphIndex === idx"
+              :class="{ active: activeSubgraphIndex === idx }"
+              @click="activeSubgraphIndex = idx"
+            >
+              <span>{{ sg.label }}</span>
+              <small class="badge" :class="connectivityLabels[sg.connectivity]?.tone || ''">{{ sg.entities.length }} 实体 · {{ sg.relations.length }} 关系</small>
+            </button>
+          </div>
+          <p v-if="activeSubgraph.difference_note" class="note candidate-diff-note">{{ activeSubgraph.difference_note }}</p>
+
+          <div class="narrative-box" aria-label="逻辑关系陈述">
+            <p>{{ activeSubgraph.narrative }}</p>
+          </div>
+
+          <section v-if="result.sql_preview" class="sql-preview" aria-label="SQL 草稿">
+            <h3>SQL 草稿</h3>
+            <small v-if="result.sql_preview.sql">由项目模型生成，未执行。</small>
+            <pre v-if="result.sql_preview.sql"><code>{{ result.sql_preview.sql }}</code></pre>
+            <p v-else role="status">{{ result.sql_preview.reason || new ApiError(result.sql_preview.code || 'sql_preview_model_failed').message }}</p>
+          </section>
+
+          <div class="subgraph-section-block">
+            <h3>核心实体与编码</h3>
+            <div class="entity-pill-grid">
+              <article v-for="ent in activeSubgraph.entities" :key="ent.id" class="entity-pill-card">
+                <div class="entity-pill-head">
+                  <strong>{{ ent.name }}</strong>
+                  <span class="badge" :class="roleLabels[ent.role]?.tone || ''">{{ roleLabels[ent.role]?.text || ent.role }}</span>
+                  <span class="badge">{{ ent.kind_label }}</span>
+                </div>
+                <div v-if="formatIdentity(ent.identity)" class="entity-pill-code mono">{{ formatIdentity(ent.identity) }}</div>
+                <p v-if="ent.description && ent.description !== ent.kind_label" class="entity-pill-desc">{{ ent.description }}</p>
+              </article>
+            </div>
+          </div>
+
+          <div v-if="activeSubgraph.hierarchy_expansions?.length" class="subgraph-section-block" aria-label="层级与维度展开">
+            <h3>层级 / 维度展开</h3>
+            <div class="hierarchy-expansion-list">
+              <article v-for="exp in activeSubgraph.hierarchy_expansions" :key="`${exp.from_entity}:${exp.target_kind}:${exp.relation}`" class="hierarchy-expansion-card">
+                <div class="hierarchy-expansion-head">
+                  <strong>{{ exp.from_name }}</strong>
+                  <span class="muted">→ {{ exp.relation_label }} →</span>
+                  <span class="badge blue">{{ exp.target_kind_label }} · 共 {{ exp.total_count }} 个</span>
+                </div>
+                <div v-if="exp.samples.length" class="chips">
+                  <span v-for="sample in exp.samples" :key="sample.id" class="subgraph-slot-chip">
+                    <span>{{ sample.name }}</span>
+                    <small v-if="formatIdentity(sample.identity)" class="mono muted">{{ formatIdentity(sample.identity) }}</small>
+                  </span>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <div
+            v-if="activeSubgraph.gaps && (activeSubgraph.gaps.modifiers.length || activeSubgraph.gaps.unresolved_terms.length || activeSubgraph.gaps.unconnected_slots.length || activeSubgraph.gaps.approximate_matches.length)"
+            class="subgraph-meta-bar"
+            aria-label="边界与缺口提示"
+          >
+            <span v-for="approx in activeSubgraph.gaps.approximate_matches" :key="approx.slot" class="badge amber">近似匹配：“{{ approx.slot }}”→「{{ approx.matched_entity }}」({{ approx.score.toFixed(2) }})</span>
+            <span v-if="activeSubgraph.gaps.unresolved_terms.length" class="badge red">图谱未覆盖：{{ activeSubgraph.gaps.unresolved_terms.join('、') }}</span>
+            <span v-if="activeSubgraph.gaps.unconnected_slots.length" class="badge amber">未连通：{{ activeSubgraph.gaps.unconnected_slots.join('、') }}</span>
+            <span v-if="activeSubgraph.gaps.modifiers.length" class="badge">时间/分析修饰：{{ activeSubgraph.gaps.modifiers.join('、') }}</span>
+          </div>
+
+          <details v-if="result.yaml_context || result.markdown_context" class="context-export-preview">
+            <summary>查看可交付最小上下文（YAML / Markdown）</summary>
+            <div class="two-fields context-export-grid">
+              <div v-if="result.yaml_context">
+                <h4>YAML（极简图结构）</h4>
+                <pre class="code">{{ result.yaml_context }}</pre>
+              </div>
+              <div v-if="result.markdown_context">
+                <h4>Markdown（Prompt 直用）</h4>
+                <pre class="code">{{ result.markdown_context }}</pre>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section v-if="activeSubgraphVisualGraph" class="panel subgraph-visual-panel" aria-label="召回子图可视化">
+        <div class="panel-head">
+          <h2>拓扑关系可视化</h2>
+          <div class="subgraph-legend">
+            <span><i class="legend-dot seed"></i>锚点</span>
+            <span><i class="legend-dot bridge"></i>桥接</span>
+            <span><i class="legend-dot neighbor"></i>示例</span>
+          </div>
+        </div>
+        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" compact/>
+      </section>
+
+      <section v-if="activeSubgraph.data_bindings?.length" class="panel retrieval-summary-panel related-tables-section" aria-label="关联物理表与列映射">
+        <div class="panel-head">
+          <h2>数据落点与过滤条件 ({{ activeSubgraph.data_bindings.length }})</h2>
+        </div>
+        <div class="panel-body">
+          <div class="related-tables-grid">
+            <article v-for="tbl in activeSubgraph.data_bindings" :key="tbl.table" class="related-table-card">
+              <div class="related-table-head">
+                <span class="related-table-name">{{ tbl.table }}</span>
+                <span class="badge" :class="tbl.single_table_sufficient ? 'green' : 'blue'">{{ tbl.single_table_sufficient ? `单表可出数 · ${tbl.coverage}` : `覆盖 ${tbl.coverage}` }}</span>
+              </div>
+              <div v-if="tbl.filter_bindings?.length" class="filter-bindings-list">
+                <div v-for="(fb, idx) in tbl.filter_bindings" :key="`${fb.entity}-${idx}`" class="filter-binding-row">
+                  <strong>{{ fb.entity }}</strong>
+                  <span class="muted">→</span>
+                  <code v-for="(val, col) in fb.values" :key="col">{{ col }} = {{ JSON.stringify(val) }}</code>
+                  <small v-if="fb.label_column" class="muted">（名称列 {{ fb.label_column }}）</small>
+                </div>
+              </div>
+              <div v-if="tbl.relation_labels?.length || tbl.relations.length" class="chips">
+                <span v-for="rel in (tbl.relation_labels?.length ? tbl.relation_labels : tbl.relations)" :key="rel" class="badge">{{ stripDefinitionVariant(rel) }}</span>
+              </div>
+              <div v-if="tbl.property_columns.length" class="related-table-cols">
+                <div>可用属性/时间列：<code v-for="col in tbl.property_columns.slice(0, 12)" :key="col">{{ col }}</code></div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <details class="panel debug-drawer">
+        <summary>开发者调试信息与底层溯源（槽位打分 · 原始节点与边 · Agent 上下文 JSON）</summary>
+        <div class="panel-body">
+          <div class="report-summary">
+            <div><small>主子图节点</small><strong>{{ result.nodes.length }}</strong></div>
+            <div><small>关系</small><strong>{{ result.edges.length }}</strong></div>
+            <div><small>候选子图数</small><strong>{{ result.subgraphs?.length || 0 }}</strong></div>
+            <div><small>连通分量</small><strong>{{ result.connected_components.length }}</strong></div>
+          </div>
+          <div v-if="result.slots.length" class="slot-grid">
+            <div v-for="slot in result.slots" :key="slot.surface" class="slot-card">
+              <h3>{{ slot.surface }}</h3>
+              <p v-if="!slot.candidates.length" class="field-hint">无匹配候选</p>
+              <ul v-else class="candidate-list">
+                <li v-for="cand in slot.candidates.slice(0, 6)" :key="cand.node_id">
+                  <span>
+                    <strong>{{ cand.display_name || nodeMap.get(cand.node_id)?.display_name || cand.node_id }}</strong>
+                    <small class="badge">{{ stripDefinitionVariant(cand.kind) }}</small>
+                  </span>
+                  <small class="mono muted">
+                    <template v-if="cand.rrf_score != null">RRF {{ cand.rrf_score.toFixed(4) }}</template>
+                    <template v-if="cand.vec_score != null"> · Vec {{ cand.vec_score.toFixed(3) }}</template>
+                    <template v-if="cand.lex_rank != null"> · Lex #{{ cand.lex_rank }}</template>
+                  </small>
+                </li>
+              </ul>
+            </div>
+          </div>
+          <details v-if="result.agent_context" class="agent-context" style="margin-top: 14px">
+            <summary>查看完整 Agent 上下文 JSON</summary>
+            <pre>{{ JSON.stringify(result.agent_context, null, 2) }}</pre>
+          </details>
+        </div>
+      </details>
+    </template>
+
+    <template v-else-if="result">
       <section class="panel retrieval-summary-panel">
         <div class="panel-head">
           <h2>检索结果</h2>
@@ -656,7 +986,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
         </div>
       </section>
 
-      <section v-if="subgraphVisualGraph" class="panel subgraph-visual-panel" aria-label="召回子图可视化">
+      <section v-if="activeSubgraphVisualGraph" class="panel subgraph-visual-panel" aria-label="召回子图可视化">
         <div class="panel-head">
           <h2>召回子图可视化</h2>
           <div class="subgraph-legend">
@@ -665,7 +995,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
             <span><i class="legend-dot neighbor"></i>扩展节点</span>
           </div>
         </div>
-        <GraphCanvas :graph="subgraphVisualGraph" layer="business" :project-id="projectId" compact/>
+        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" compact/>
       </section>
 
       <div v-if="showMainGraph" class="two-fields retrieval-detail-grid">
@@ -705,7 +1035,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
                       <span v-if="node.is_bridge" class="badge amber">桥接</span>
                       <small class="result-node-id mono">{{ node.id }}</small>
                     </td>
-                    <td><span class="badge">{{ node.kind }}</span></td>
+                    <td><span class="badge">{{ stripDefinitionVariant(node.kind) }}</span></td>
                     <td class="mono">{{ node.english_name || '—' }}</td>
                     <td class="mono">{{ JSON.stringify(node.identity || {}) }}</td>
                   </tr>
@@ -727,7 +1057,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
                 <tbody>
                   <tr v-for="edge in result.edges" :key="edge.id">
                     <td>{{ nodeMap.get(edge.source)?.display_name || edge.source }}</td>
-                    <td><span class="badge blue">{{ edge.relation }}</span></td>
+                    <td><span class="badge blue">{{ stripDefinitionVariant(edge.relation) }}</span></td>
                     <td>{{ nodeMap.get(edge.target)?.display_name || edge.target }}</td>
                     <td><details v-for="(observation, index) in edge.observations || []" :key="index">
                       <summary>{{ contextLabel(observation.business_context) }}</summary>

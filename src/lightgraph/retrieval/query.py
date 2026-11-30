@@ -48,6 +48,12 @@ class RetrieveSubgraphRequest(BaseModel):
 
     conditions: list[Condition] = Field(default_factory=list, max_length=12)
     drill_role: str | None = Field(default=None, min_length=1, max_length=120)
+    include_data_bindings: bool = Field(default=True,
+        description='Include physical table bindings and exact column=value filter mappings in subgraph results.')
+    include_debug: bool = Field(default=False,
+        description='Include internal variant/debug metadata in subgraph results.')
+    max_subgraphs: int = Field(default=3, ge=1, le=5,
+        description='Maximum number of distinct Top-K candidate subgraphs to return in subgraph mode.')
 
     @model_validator(mode='before')
     @classmethod
@@ -90,9 +96,12 @@ class RetrieveSubgraphRequest(BaseModel):
         if self.mode == 'subgraph':
             if not self.query.strip() or options - {
                     'mode', 'query', 'business_context', 'method', 'top_p_seeds',
-                    'max_depth', 'hub_degree_limit', 'max_nodes', 'max_edges'}:
+                    'max_depth', 'hub_degree_limit', 'max_nodes', 'max_edges',
+                    'include_data_bindings', 'include_debug', 'max_subgraphs'}:
                 raise ValueError('subgraph_requires_natural_language_query')
             return self
+        if options & {'include_data_bindings', 'include_debug', 'max_subgraphs'}:
+            raise ValueError('subgraph_options_require_subgraph_mode')
         if self.mode == 'auto':
             if not self.query.strip() or options - {'mode', 'query', 'business_context', 'max_depth', 'max_nodes', 'max_edges',
                                                      'include_endpoint_variants'}:
@@ -150,6 +159,9 @@ class RetrieveSubgraphRequest(BaseModel):
                 hub_degree_limit=self.hub_degree_limit if 'hub_degree_limit' in options else 250,
                 max_nodes=self.max_nodes if 'max_nodes' in options else 32,
                 max_edges=self.max_edges if 'max_edges' in options else 64,
+                include_data_bindings=self.include_data_bindings,
+                include_debug=self.include_debug,
+                max_subgraphs=self.max_subgraphs,
             )
         if self.mode == 'hierarchy':
             from .direct_hierarchy import retrieve_hierarchy
@@ -178,7 +190,7 @@ class RetrieveSubgraphRequest(BaseModel):
                 max_nodes=self.max_nodes, max_edges=self.max_edges)
         if self.mode == 'drilldown':
             from .drilldown import retrieve_drilldown
-            options = self.model_dump(exclude={'mode', 'hierarchy_direction', 'target_kind', 'node_id', 'hops', 'top_p_seeds', 'max_per_rel', 'hub_degree_limit', 'conditions', 'drill_role', 'relation_types', 'include_endpoint_variants'})
+            options = self.model_dump(exclude={'mode', 'hierarchy_direction', 'target_kind', 'node_id', 'hops', 'top_p_seeds', 'max_per_rel', 'hub_degree_limit', 'conditions', 'drill_role', 'relation_types', 'include_endpoint_variants', 'include_data_bindings', 'include_debug', 'max_subgraphs'})
             return retrieve_drilldown(retriever, scopes=scopes, relation_types=relations, **options)
-        options = self.model_dump(exclude={'mode', 'hierarchy_direction', 'target_kind', 'seed_ids', 'target_id', 'direction', 'relation_types', 'max_depth', 'conditions', 'drill_role', 'include_endpoint_variants'})
+        options = self.model_dump(exclude={'mode', 'hierarchy_direction', 'target_kind', 'seed_ids', 'target_id', 'direction', 'relation_types', 'max_depth', 'conditions', 'drill_role', 'include_endpoint_variants', 'include_data_bindings', 'include_debug', 'max_subgraphs'})
         return retriever.retrieve(scopes=scopes, **options)

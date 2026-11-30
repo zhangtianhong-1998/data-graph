@@ -72,14 +72,18 @@ export function metadataRelationValues(endpoint: MetadataEndpoint): Record<strin
     '证据引用': column.evidence_refs || [] }
 }
 const chinese = (value: string) => /[\u3400-\u9fff]/.test(value)
+export const stripDefinitionVariant = (raw: unknown): string =>
+  String(raw || '').replace(/__def_[0-9a-f]{16,64}$/i, '')
 export function vocabularyLabel(category: keyof DisplaySchema, raw: unknown, schema: DisplaySchema = {}): string {
   const name = String(raw || '')
   if (!name) return category === 'relations' ? '关联' : '未提供'
+  const clean = stripDefinitionVariant(name)
   const entry = schema[category]?.find(value => value.name === name)
+    || (clean !== name ? schema[category]?.find(value => value.name === clean) : undefined)
   // Descriptions are definitions, not invented translations. Long definitions
   // remain available as tooltips and in the detail panel.
-  const builtin = (category === 'relations' ? relations : category === 'entity_types' ? kinds : properties)[name]
-  const declared = entry?.display_label || (chinese(name) ? name : entry?.description) || builtin
+  const builtin = (category === 'relations' ? relations : category === 'entity_types' ? kinds : properties)[clean]
+  const declared = entry?.display_label || (chinese(clean) ? clean : entry?.description) || builtin
   if (declared && chinese(declared)) {
     // Prefer the definition's own opening name/clause, without inventing a translation.
     const opening = declared.split(/[：:，,；;。\n]/, 1)[0].trim()
@@ -87,10 +91,14 @@ export function vocabularyLabel(category: keyof DisplaySchema, raw: unknown, sch
     return title.length > 24 ? title.slice(0, 23) + '…' : title
   }
   if (entry?.display_label) return entry.display_label.length > 24 ? entry.display_label.slice(0, 23) + '…' : entry.display_label
-  return builtin || (chinese(name) ? name : `${name}（未提供中文名）`)
+  return builtin || (chinese(clean) ? clean : `${clean}（未提供中文名）`)
 }
 export function vocabularyDescription(category: keyof DisplaySchema, raw: unknown, schema: DisplaySchema = {}): string {
-  return schema[category]?.find(value => value.name === raw)?.description || ''
+  const name = String(raw || '')
+  const clean = stripDefinitionVariant(name)
+  return schema[category]?.find(value => value.name === name)?.description
+    || (clean !== name ? schema[category]?.find(value => value.name === clean)?.description : '')
+    || ''
 }
 export function mergeDisplaySchema(...schemas: Array<DisplaySchema | undefined>): DisplaySchema {
   const result: DisplaySchema = {}

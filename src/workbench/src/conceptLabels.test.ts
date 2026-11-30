@@ -31,4 +31,13 @@ describe('concept context display', () => {
     expect(vocabularyLabel('relations', 'binds_product')).toBe('关联产品')
     expect(vocabularyLabel('relations', 'binds_channel')).toBe('关联渠道')
   })
+
+  it('strips internal __def_ variant hashes from relation and entity labels', () => {
+    const rawRel = 'report_item_by_track_type__def_5a51ed4a1966214930b91547ce746bbf'
+    expect(vocabularyLabel('relations', rawRel)).not.toContain('__def_')
+    expect(vocabularyLabel('relations', rawRel)).toContain('report_item_by_track_type')
+    expect(vocabularyLabel('relations', rawRel, {
+      relations: [{ name: 'report_item_by_track_type', description: '按三产赛道维度统计报表项' }],
+    })).toBe('按三产赛道维度统计报表项')
+  })
 })
