@@ -98,20 +98,26 @@ class TransformersLastTokenBackend:
         if not texts:
             return []
         torch = self._torch
-        batch = self._tokenizer(texts, padding=True, truncation=True, max_length=8192, return_tensors='pt')
-        batch = {k: v.to(self._device) for k, v in batch.items()}
-        with torch.no_grad():
-            outputs = self._model(**batch)
-            hidden = outputs.last_hidden_state
-            mask = batch['attention_mask']
-            left_padding = bool((mask[:, -1].sum() == mask.shape[0]).item())
-            if left_padding:
-                pooled = hidden[:, -1]
-            else:
-                seq_lens = mask.sum(dim=1) - 1
-                pooled = hidden[torch.arange(hidden.shape[0], device=hidden.device), seq_lens]
-            normalized = torch.nn.functional.normalize(pooled, p=2, dim=1)
-        return normalized.cpu().tolist()
+        out: list[list[float]] = []
+        # Bound per-forward micro-batch to prevent 512 x 8192 attention OOM when one long text meets 511 short texts.
+        micro_batch = 32
+        for start in range(0, len(texts), micro_batch):
+            chunk = texts[start:start + micro_batch]
+            batch = self._tokenizer(chunk, padding=True, truncation=True, max_length=8192, return_tensors='pt')
+            batch = {k: v.to(self._device) for k, v in batch.items()}
+            with torch.no_grad():
+                outputs = self._model(**batch)
+                hidden = outputs.last_hidden_state
+                mask = batch['attention_mask']
+                left_padding = bool((mask[:, -1].sum() == mask.shape[0]).item())
+                if left_padding:
+                    pooled = hidden[:, -1]
+                else:
+                    seq_lens = mask.sum(dim=1) - 1
+                    pooled = hidden[torch.arange(hidden.shape[0], device=hidden.device), seq_lens]
+                normalized = torch.nn.functional.normalize(pooled, p=2, dim=1)
+            out.extend(normalized.cpu().tolist())
+        return out
 
 
 def load_local_backend(
@@ -157,7 +163,7 @@ class _InferenceGuard:
         self.app, self.key = app, key
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http' or not scope['path'].startswith('/v1/'):
+        if scope['type'] != 'http' or not (scope['path'].startswith('/v1/') or scope['path'] == '/health'):
             return await self.app(scope, receive, send)
         headers = dict(scope.get('headers', []))
         host = (scope.get('client') or ('',))[0]
@@ -165,8 +171,10 @@ class _InferenceGuard:
             local = ip_address(host).is_loopback
         except ValueError:
             local = False
-        if (self.key and not hmac.compare_digest(headers.get(b'authorization', b''), b'Bearer ' + self.key)
-                or not self.key and not local):
+        raw_auth = headers.get(b'authorization', b'')
+        scheme, _, token = raw_auth.partition(b' ')
+        bearer_ok = bool(self.key and scheme.lower() == b'bearer' and hmac.compare_digest(token.strip(), self.key))
+        if (self.key and not bearer_ok) or (not self.key and not local):
             return await JSONResponse({'detail': 'embedding_auth_required'}, 401)(scope, receive, send)
         if scope['path'] != '/v1/embeddings':
             return await self.app(scope, receive, send)

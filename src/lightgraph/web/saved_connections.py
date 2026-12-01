@@ -129,9 +129,10 @@ class SavedConnections:
 
     def edit_stamp(self, pid, kind, key, form):
         # A durable keyed tag pins the exact form across sessions and restarts.
-        _safe_path(self.key_path)
-        message = json.dumps(['edit-reference-v1', pid, kind, key, form], sort_keys=True).encode()
-        return hmac.digest(_read(self.key_path, 128), message, 'sha256').hex()
+        with _LOCK, _safe_storage_errors():
+            _safe_path(self.key_path)
+            message = json.dumps(['edit-reference-v1', pid, kind, key, form], sort_keys=True).encode()
+            return hmac.digest(_read(self.key_path, 128), message, 'sha256').hex()
 
     def _cipher(self, *, create: bool) -> Fernet:
         _safe_path(self.key_path)

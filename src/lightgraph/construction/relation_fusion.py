@@ -17,6 +17,140 @@ from .relation_assertions import support_address
 
 
 _LEVEL_SPLIT_RE = re.compile(r'(?:^|_)l\d+(?:_|$)|_l\d+.*_l\d+', re.I)
+_DEF_HASH_SUFFIX_RE = re.compile(r'__def_[0-9a-f]{8,}$', re.I)
+_IDENT_TOKEN_RE = re.compile(r'[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+\d*|\d+')
+_CJK_SPAN_RE = re.compile(r'[\u4e00-\u9fff]{2,}')
+_HIERARCHY_STRUCTURAL_TOKENS = frozenset({
+    'parent', 'parents', 'child', 'children', 'of', 'to', 'has', 'have', 'belongs', 'belong',
+    'sub', 'super', 'upper', 'lower', 'ancestor', 'ancestors', 'descendant', 'descendants',
+    'tree', 'hierarchy', 'hierarchical', 'level', 'lv', 'lvl', 'node', 'item', 'direct',
+})
+_ORDINARY_CONNECTOR_TOKENS = frozenset({
+    'by', 'to', 'of', 'for', 'with', 'in', 'on', 'at', 'from', 'has', 'have',
+    'rel', 'relation', 'link', 'linked', 'assoc', 'associated', 'dim', 'dimension', 'slice', 'breakdown',
+})
+_DIMENSIONAL_LINK_TOKENS = frozenset({'by', 'to', 'dim', 'dimension', 'slice', 'breakdown'})
+_DIMENSIONAL_DESC_RE = re.compile(
+    r'拆解|维度|统计|分组|汇总|切片|关联.{0,8}维度|按.{1,10}(?:拆解|统计|分组|汇总|切片)|'
+    r'\b(?:breakdown|dimension|sliced?\s+by|grouped\s+by)\b',
+    re.I,
+)
+
+
+def _clean_rel_name(name: str) -> str:
+    return _DEF_HASH_SUFFIX_RE.sub('', str(name or '')).strip()
+
+
+def _ident_tokens(name: str) -> list[str]:
+    clean = _clean_rel_name(name)
+    tokens: list[str] = []
+    for part in clean.split('_'):
+        if not part:
+            continue
+        sub = _IDENT_TOKEN_RE.findall(part)
+        if sub:
+            tokens.extend(tok.lower() for tok in sub)
+        else:
+            tokens.append(part.lower())
+    return tokens
+
+
+def _endpoint_matches_token(tok: str, endpoint_tokens: set[str]) -> bool:
+    if tok in endpoint_tokens:
+        return True
+    if len(tok) >= 3:
+        for et in endpoint_tokens:
+            if len(et) >= 4 and (et.startswith(tok) or tok.startswith(et)):
+                return True
+    return False
+
+
+def _cjk_bigrams(text: str) -> set[str]:
+    grams: set[str] = set()
+    for span in _CJK_SPAN_RE.findall(text or ''):
+        for i in range(len(span) - 1):
+            grams.add(span[i:i + 2])
+    return grams
+
+
+def _hierarchy_types_semantically_compatible(
+    left: str,
+    right: str,
+    rel_defs: dict[str, dict[str, Any]],
+    entity_type: str,
+) -> bool:
+    clean_l, clean_r = _clean_rel_name(left), _clean_rel_name(right)
+    d_l, d_r = rel_defs.get(left) or {}, rel_defs.get(right) or {}
+    fam_l = _clean_rel_name(d_l.get('original_type') or clean_l)
+    fam_r = _clean_rel_name(d_r.get('original_type') or clean_r)
+    if clean_l == clean_r or fam_l == fam_r:
+        return True
+    ent_tokens = set(_ident_tokens(entity_type))
+
+    def _domain_qualifiers(name: str) -> set[str]:
+        quals: set[str] = set()
+        for tok in _ident_tokens(name):
+            if tok in _HIERARCHY_STRUCTURAL_TOKENS or _endpoint_matches_token(tok, ent_tokens):
+                continue
+            if re.fullmatch(r'l?\d+|lv\d+|level\d+', tok):
+                continue
+            quals.add(tok)
+        return quals
+
+    quals_l, quals_r = _domain_qualifiers(fam_l), _domain_qualifiers(fam_r)
+    if quals_l != quals_r:
+        return False
+    return True
+
+
+def _ordinary_types_semantically_compatible(
+    left: str,
+    right: str,
+    rel_defs: dict[str, dict[str, Any]],
+    src_type: str,
+    dst_type: str,
+) -> bool:
+    clean_l, clean_r = _clean_rel_name(left), _clean_rel_name(right)
+    d_l, d_r = rel_defs.get(left) or {}, rel_defs.get(right) or {}
+    fam_l = _clean_rel_name(d_l.get('original_type') or clean_l)
+    fam_r = _clean_rel_name(d_r.get('original_type') or clean_r)
+    if clean_l == clean_r or fam_l == fam_r:
+        return True
+
+    ent_tokens = set(_ident_tokens(src_type)) | set(_ident_tokens(dst_type))
+    toks_l, toks_r = _ident_tokens(fam_l), _ident_tokens(fam_r)
+    res_l = {t for t in toks_l if t not in _ORDINARY_CONNECTOR_TOKENS and not _endpoint_matches_token(t, ent_tokens)}
+    res_r = {t for t in toks_r if t not in _ORDINARY_CONNECTOR_TOKENS and not _endpoint_matches_token(t, ent_tokens)}
+
+    desc_l = str(d_l.get('description') or '').strip()
+    desc_r = str(d_r.get('description') or '').strip()
+
+    if not res_l and not res_r:
+        if desc_l and desc_r:
+            grams_l, grams_r = _cjk_bigrams(desc_l), _cjk_bigrams(desc_r)
+            if grams_l and grams_r and not (grams_l & grams_r):
+                return False
+        return True
+
+    if res_l == res_r:
+        if desc_l and desc_r:
+            grams_l, grams_r = _cjk_bigrams(desc_l), _cjk_bigrams(desc_r)
+            if grams_l and grams_r and not (grams_l & grams_r):
+                return False
+        return True
+
+    # Allow pure dimensional slicing synonyms (e.g. 'metric_by_product' <-> 'indicator_to_prod') ONLY when:
+    # 1) both names contain explicit dimensional linkers ('by'/'to'/'dim'),
+    # 2) at least one side has zero non-endpoint residual tokens (and the other has at most 1 endpoint-synonym noun), and
+    # 3) both descriptions explicitly state dimensional slicing/association and share core subject/target terms.
+    has_dim_linker = bool(set(toks_l) & _DIMENSIONAL_LINK_TOKENS) and bool(set(toks_r) & _DIMENSIONAL_LINK_TOKENS)
+    if (has_dim_linker and (not res_l or not res_r) and len(res_l) <= 1 and len(res_r) <= 1
+            and desc_l and desc_r
+            and _DIMENSIONAL_DESC_RE.search(desc_l) and _DIMENSIONAL_DESC_RE.search(desc_r)):
+        shared_grams = _cjk_bigrams(desc_l) & _cjk_bigrams(desc_r)
+        if len(shared_grams) >= 2:
+            return True
+    return False
 
 
 def _is_level_split_name(name: str) -> bool:
@@ -83,15 +217,23 @@ def _support_properties_sig(support: dict[str, Any], *, strip_positions: bool) -
     return canonical([kept_obs, kept_const])
 
 
-def _connected_type_components(compat_groups: dict[Any, list[dict[str, Any]]]) -> list[set[str]]:
-    """Group relation types only when they share at least one verified compatible endpoint pair."""
+def _connected_type_components(
+    compat_groups: dict[Any, list[dict[str, Any]]],
+    *,
+    can_link=None,
+) -> list[set[str]]:
+    """Group relation types only when they share compatible observations AND pass semantic equivalence checks."""
     adj: dict[str, set[str]] = defaultdict(set)
     for edges in compat_groups.values():
-        types = {edge['type'] for edge in edges}
+        types = sorted({edge['type'] for edge in edges})
         if len(types) < 2:
             continue
-        for left in types:
-            adj[left].update(types - {left})
+        for i, left in enumerate(types):
+            for right in types[i + 1:]:
+                if can_link is not None and not can_link(left, right):
+                    continue
+                adj[left].add(right)
+                adj[right].add(left)
     visited: set[str] = set()
     components: list[set[str]] = []
     for rel_type in sorted(adj):
@@ -253,6 +395,7 @@ def _apply_component_fusion(
     compat_groups: dict[Any, list[dict[str, Any]]],
     target_endpoints_for_group,
     canonical_def: dict[str, Any],
+    fallback_def: dict[str, Any] | None = None,
     deduplicate_changed: bool,
     touched_rel_types: set[str],
 ) -> tuple[int, int]:
@@ -265,18 +408,26 @@ def _apply_component_fusion(
     comp_edge_obj_ids = {id(edge) for edges in comp_groups.values() for edge in edges}
     outside_edge_ids = {edge['id'] for edge in graph['edges'] if id(edge) not in comp_edge_obj_ids}
 
-    planned: dict[Any, tuple[str, str, str, list[dict[str, Any]]]] = {}
-    id_counts: Counter[str] = Counter()
-    for key, edges in sorted(comp_groups.items(), key=lambda item: canonical(item[0])):
-        src, dst = target_endpoints_for_group(key, edges)
-        ordered = sorted(edges, key=canonical)
-        sample = next((e for e in ordered if e['type'] == canonical_def['type']), ordered[0])
-        probe = {'type': canonical_def['type'], 'source': src, 'target': dst}
-        if 'business_context' in sample:
-            probe['business_context'] = sample['business_context']
-        target_id = relation_identity(probe)
-        planned[key] = (target_id, src, dst, edges)
-        id_counts[target_id] += 1
+    def _plan_with(active_def: dict[str, Any]):
+        planned_map: dict[Any, tuple[str, str, str, list[dict[str, Any]]]] = {}
+        counts: Counter[str] = Counter()
+        for key, edges in sorted(comp_groups.items(), key=lambda item: canonical(item[0])):
+            src, dst = target_endpoints_for_group(key, edges)
+            ordered = sorted(edges, key=canonical)
+            sample = next((e for e in ordered if e['type'] == active_def['type']), ordered[0])
+            probe = {'type': active_def['type'], 'source': src, 'target': dst}
+            if 'business_context' in sample:
+                probe['business_context'] = sample['business_context']
+            target_id = relation_identity(probe)
+            planned_map[key] = (target_id, src, dst, edges)
+            counts[target_id] += 1
+        return planned_map, counts
+
+    planned, id_counts = _plan_with(canonical_def)
+    if (fallback_def is not None and canonical_def['type'] != fallback_def['type']
+            and any(tid in outside_edge_ids or id_counts[tid] > 1 for tid, _, _, _ in planned.values())):
+        canonical_def = fallback_def
+        planned, id_counts = _plan_with(canonical_def)
 
     replacements: dict[int, dict[str, Any]] = {}
     removed_obj_ids: set[int] = set()
@@ -369,6 +520,19 @@ def _fuse_hierarchy_relations(
             continue
         parent_id, child_id = (src, dst) if orientation == 'parent_to_child' else (dst, src)
         supports = edge['supports']
+        directed_col_bindings = set()
+        valid_cols = True
+        for support in supports:
+            prov = support.get('provenance') or {}
+            sk = tuple(prov.get('source_key_columns') or ())
+            tk = tuple(prov.get('target_key_columns') or ())
+            if not sk or not tk:
+                valid_cols = False
+                break
+            p_cols, c_cols = (sk, tk) if orientation == 'parent_to_child' else (tk, sk)
+            directed_col_bindings.add((p_cols, c_cols))
+        if not valid_cols:
+            continue
         compat_key = (
             parent_id,
             child_id,
@@ -385,9 +549,51 @@ def _fuse_hierarchy_relations(
     total_collapsed = 0
 
     for family_key in sorted(families):
+        entity_type = family_key[0]
         compat_groups = families[family_key]
         coverage = pair_coverage[family_key]
-        components = _connected_type_components(compat_groups)
+        parents_by_type_child: dict[str, dict[tuple[str, str], set[str]]] = defaultdict(lambda: defaultdict(set))
+        cols_by_type_pair: dict[tuple[str, str, str, str], set[tuple[tuple[str, ...], tuple[str, ...]]]] = defaultdict(set)
+        for key, edges in compat_groups.items():
+            p_id, c_id, ctx_sig = key[0], key[1], key[2]
+            for e in edges:
+                etype = e['type']
+                e_orient = rel_defs[etype]['hierarchy_orientation']
+                parents_by_type_child[etype][(c_id, ctx_sig)].add(p_id)
+                for s in e.get('supports', ()):
+                    prov = s.get('provenance') or {}
+                    sk = tuple(prov.get('source_key_columns') or ())
+                    tk = tuple(prov.get('target_key_columns') or ())
+                    if sk and tk:
+                        cols_by_type_pair[(etype, p_id, c_id, ctx_sig)].add(
+                            (sk, tk) if e_orient == 'parent_to_child' else (tk, sk)
+                        )
+
+        def _can_link_hierarchy(t1: str, t2: str) -> bool:
+            if not _hierarchy_types_semantically_compatible(t1, t2, rel_defs, entity_type):
+                return False
+            map1, map2 = parents_by_type_child[t1], parents_by_type_child[t2]
+            for shared_child_key in set(map1) & set(map2):
+                if map1[shared_child_key] != map2[shared_child_key]:
+                    return False
+            both_level_split = (
+                _is_level_split_name(rel_defs[t1].get('original_type', t1))
+                and _is_level_split_name(rel_defs[t2].get('original_type', t2))
+            )
+            if not both_level_split:
+                shared_col_witness = False
+                for key, edges in compat_groups.items():
+                    etypes = {e['type'] for e in edges}
+                    if t1 in etypes and t2 in etypes:
+                        p_id, c_id, ctx_sig = key[0], key[1], key[2]
+                        if cols_by_type_pair[(t1, p_id, c_id, ctx_sig)] & cols_by_type_pair[(t2, p_id, c_id, ctx_sig)]:
+                            shared_col_witness = True
+                            break
+                if not shared_col_witness:
+                    return False
+            return True
+
+        components = _connected_type_components(compat_groups, can_link=_can_link_hierarchy)
         for comp_types in components:
             def _rank(rel_type: str) -> tuple:
                 defn = rel_defs[rel_type]
@@ -417,12 +623,29 @@ def _fuse_hierarchy_relations(
                 simulated = []
                 for edge in graph['edges']:
                     if edge['type'] == candidate and id(edge) not in comp_edge_obj_ids:
-                        simulated.append({'id': edge['id'], 'source': edge['source'], 'target': edge['target']})
+                        sim_edge = {
+                            'id': edge['id'],
+                            'source': edge['source'],
+                            'target': edge['target'],
+                            'supports': edge.get('supports', []),
+                        }
+                        if 'business_context' in edge:
+                            sim_edge['business_context'] = edge['business_context']
+                        simulated.append(sim_edge)
                 for key, edges in compat_groups.items():
-                    if any(edge['type'] in comp_types for edge in edges):
+                    matched_edges = [edge for edge in edges if edge['type'] in comp_types]
+                    if matched_edges:
                         parent_id, child_id = key[0], key[1]
                         sim_src, sim_dst = (parent_id, child_id) if cand_orient == 'parent_to_child' else (child_id, parent_id)
-                        simulated.append({'id': f'{sim_src}->{sim_dst}', 'source': sim_src, 'target': sim_dst})
+                        sim_edge = {
+                            'id': f'{sim_src}->{sim_dst}@{canonical(key[2])}',
+                            'source': sim_src,
+                            'target': sim_dst,
+                            'supports': [s for e in matched_edges for s in e.get('supports', ())],
+                        }
+                        if 'business_context' in matched_edges[0]:
+                            sim_edge['business_context'] = matched_edges[0]['business_context']
+                        simulated.append(sim_edge)
                 topology = detect_context_cycles(simulated)
                 if topology['complete'] and not topology['cycle_edge_ids']:
                     chosen_type = candidate
@@ -451,6 +674,7 @@ def _fuse_hierarchy_relations(
                 compat_groups=compat_groups,
                 target_endpoints_for_group=_target_endpoints,
                 canonical_def=canonical_def,
+                fallback_def=rel_defs[chosen_type],
                 deduplicate_changed=deduplicate_changed,
                 touched_rel_types=touched_rel_types,
             )
@@ -525,9 +749,13 @@ def _fuse_ordinary_relations(
     total_collapsed = 0
 
     for family_key in sorted(families):
+        src_type, dst_type = family_key[0], family_key[1]
         compat_groups = families[family_key]
         coverage = pair_coverage[family_key]
-        components = _connected_type_components(compat_groups)
+        components = _connected_type_components(
+            compat_groups,
+            can_link=lambda t1, t2: _ordinary_types_semantically_compatible(t1, t2, rel_defs, src_type, dst_type),
+        )
         for comp_types in components:
             def _rank(rel_type: str) -> tuple:
                 defn = rel_defs[rel_type]
@@ -544,14 +772,30 @@ def _fuse_ordinary_relations(
             comp_edges = [edge for edges in compat_groups.values() for edge in edges if edge['type'] in comp_types]
             comp_edge_obj_ids = {id(edge) for edge in comp_edges}
             if rel_defs[chosen_type].get('acyclic'):
-                simulated = [
-                    {'id': edge['id'], 'source': edge['source'], 'target': edge['target']}
-                    for edge in graph['edges']
-                    if edge['type'] == chosen_type and id(edge) not in comp_edge_obj_ids
-                ]
+                simulated = []
+                for edge in graph['edges']:
+                    if edge['type'] == chosen_type and id(edge) not in comp_edge_obj_ids:
+                        sim_edge = {
+                            'id': edge['id'],
+                            'source': edge['source'],
+                            'target': edge['target'],
+                            'supports': edge.get('supports', []),
+                        }
+                        if 'business_context' in edge:
+                            sim_edge['business_context'] = edge['business_context']
+                        simulated.append(sim_edge)
                 for key, edges in compat_groups.items():
-                    if any(edge['type'] in comp_types for edge in edges):
-                        simulated.append({'id': f'{key[0]}->{key[1]}', 'source': key[0], 'target': key[1]})
+                    matched_edges = [edge for edge in edges if edge['type'] in comp_types]
+                    if matched_edges:
+                        sim_edge = {
+                            'id': f'{key[0]}->{key[1]}@{canonical(key[2])}',
+                            'source': key[0],
+                            'target': key[1],
+                            'supports': [s for e in matched_edges for s in e.get('supports', ())],
+                        }
+                        if 'business_context' in matched_edges[0]:
+                            sim_edge['business_context'] = matched_edges[0]['business_context']
+                        simulated.append(sim_edge)
                 topology = detect_context_cycles(simulated)
                 if not topology['complete'] or topology['cycle_edge_ids']:
                     continue
@@ -571,6 +815,7 @@ def _fuse_ordinary_relations(
                 compat_groups=compat_groups,
                 target_endpoints_for_group=lambda key, _edges: (key[0], key[1]),
                 canonical_def=canonical_def,
+                fallback_def=rel_defs[chosen_type],
                 deduplicate_changed=deduplicate_changed,
                 touched_rel_types=touched_rel_types,
             )

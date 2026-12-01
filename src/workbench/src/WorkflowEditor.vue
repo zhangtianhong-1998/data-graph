@@ -175,18 +175,31 @@ function makeMergeNode(
   }
 }
 
+function nextEdgeId(preferred: string, usedEdges: Set<string>): string {
+  if (!usedEdges.has(preferred)) {
+    usedEdges.add(preferred)
+    return preferred
+  }
+  let n = 2
+  while (usedEdges.has(`${preferred}_${n}`)) n++
+  const chosen = `${preferred}_${n}`
+  usedEdges.add(chosen)
+  return chosen
+}
+
 function addExtractNode(pos?: WorkflowPosition) {
   const next = normalizeWorkflow(current.value)
   next.enabled = true
   const position = pos || { x: 60, y: 40 + next.units.length * 135 }
   const node = makeExtractNode(next.units, next.merge_nodes || [], position)
   next.units.push(node)
-  // If user adds extract node and there are no merge nodes yet, wire to output only if edges already exist or it's first node.
+  const usedEdges = new Set((next.edges || []).map(e => e.edge_id))
+  // Route directly to output when no merge nodes exist yet, or into the sole merge node when one exists.
   if (!(next.merge_nodes || []).length) {
-    next.edges = [...(next.edges || []), { edge_id: `e_${node.unit_id}_out`, source: node.unit_id, target: 'output' }]
+    next.edges = [...(next.edges || []), { edge_id: nextEdgeId(`e_${node.unit_id}_out`, usedEdges), source: node.unit_id, target: 'output' }]
   } else if (next.merge_nodes && next.merge_nodes.length === 1) {
     const targetMerge = next.merge_nodes[0]!.node_id
-    next.edges = [...(next.edges || []), { edge_id: `e_${node.unit_id}_${targetMerge}`, source: node.unit_id, target: targetMerge }]
+    next.edges = [...(next.edges || []), { edge_id: nextEdgeId(`e_${node.unit_id}_${targetMerge}`, usedEdges), source: node.unit_id, target: targetMerge }]
   }
   selectedId.value = node.unit_id
   commit(next)
@@ -203,22 +216,25 @@ function addMergeNode(pos?: WorkflowPosition) {
   if (merges.length === 0) {
     const existingEdges = next.edges || []
     const rerouted: WorkflowEdgeConfig[] = []
+    const usedEdges = new Set<string>()
     for (const edge of existingEdges) {
       if (edge.target === 'output' && next.units.some(u => u.unit_id === edge.source)) {
-        rerouted.push({ edge_id: `e_${edge.source}_${mnode.node_id}`, source: edge.source, target: mnode.node_id })
+        rerouted.push({ edge_id: nextEdgeId(`e_${edge.source}_${mnode.node_id}`, usedEdges), source: edge.source, target: mnode.node_id })
       } else {
+        usedEdges.add(edge.edge_id)
         rerouted.push(edge)
       }
     }
     for (const u of next.units) {
       if (!rerouted.some(e => e.source === u.unit_id)) {
-        rerouted.push({ edge_id: `e_${u.unit_id}_${mnode.node_id}`, source: u.unit_id, target: mnode.node_id })
+        rerouted.push({ edge_id: nextEdgeId(`e_${u.unit_id}_${mnode.node_id}`, usedEdges), source: u.unit_id, target: mnode.node_id })
       }
     }
-    rerouted.push({ edge_id: `e_${mnode.node_id}_out`, source: mnode.node_id, target: 'output' })
+    rerouted.push({ edge_id: nextEdgeId(`e_${mnode.node_id}_out`, usedEdges), source: mnode.node_id, target: 'output' })
     next.edges = rerouted
   } else {
-    next.edges = [...(next.edges || []), { edge_id: `e_${mnode.node_id}_out`, source: mnode.node_id, target: 'output' }]
+    const usedEdges = new Set((next.edges || []).map(e => e.edge_id))
+    next.edges = [...(next.edges || []), { edge_id: nextEdgeId(`e_${mnode.node_id}_out`, usedEdges), source: mnode.node_id, target: 'output' }]
   }
   selectedId.value = mnode.node_id
   commit(next)
@@ -650,20 +666,44 @@ function updateExtractField<K extends keyof WorkflowUnitConfig>(index: number, k
   commit(next)
 }
 
-function renameUnitId(index: number, newId: string) {
-  const trimmed = newId.trim()
-  if (!trimmed || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmed) || trimmed === 'output') return
+function renameUnitId(index: number, newId: string, inputEl?: HTMLInputElement) {
   const next = normalizeWorkflow(current.value)
   const oldId = next.units[index]?.unit_id
-  if (!oldId || oldId === trimmed) return
+  if (!oldId) return
+  const trimmed = newId.trim()
+  if (oldId === trimmed) {
+    if (inputEl && inputEl.value !== oldId) inputEl.value = oldId
+    return
+  }
+  if (!trimmed || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(trimmed) || trimmed === 'output') {
+    editorError.value = trimmed === 'output'
+      ? '节点编号不能使用保留名称 output。'
+      : '节点编号须以字母或数字开头，仅限字母、数字、下划线或连字符（最长 64 位）。'
+    if (inputEl) inputEl.value = oldId
+    return
+  }
   const used = new Set([...next.units.map(u => u.unit_id), ...(next.merge_nodes || []).map(m => m.node_id)])
-  if (used.has(trimmed)) return
+  if (used.has(trimmed)) {
+    editorError.value = `节点编号「${trimmed}」已存在，请换用其他编号。`
+    if (inputEl) inputEl.value = oldId
+    return
+  }
+  editorError.value = ''
   next.units[index]!.unit_id = trimmed
-  next.edges = (next.edges || []).map(e => ({
-    ...e,
-    source: e.source === oldId ? trimmed : e.source,
-    target: e.target === oldId ? trimmed : e.target,
-  }))
+  const usedEdges = new Set<string>()
+  next.edges = (next.edges || []).map(e => {
+    const newSrc = e.source === oldId ? trimmed : e.source
+    const newDst = e.target === oldId ? trimmed : e.target
+    let desiredEdgeId = e.edge_id
+    if (e.source === oldId && e.edge_id === `e_${oldId}_out`) desiredEdgeId = `e_${trimmed}_out`
+    else if (e.source === oldId && e.edge_id === `e_${oldId}_${e.target}`) desiredEdgeId = `e_${trimmed}_${newDst}`
+    return {
+      ...e,
+      edge_id: nextEdgeId(desiredEdgeId, usedEdges),
+      source: newSrc,
+      target: newDst,
+    }
+  })
   if (selectedId.value === oldId) selectedId.value = trimmed
   commit(next)
 }
@@ -736,9 +776,11 @@ const otherProjects = computed(() => props.projects.filter(p => p.project_id !==
 function addInheritedGraph() {
   const pid = selectedInheritProject.value.trim()
   if (!pid) return
-  const baseId = (customInheritId.value.trim() || pid || 'base_graph').replace(/[^A-Za-z0-9_-]/g, '_')
+  const sanitizeId = (raw: string) =>
+    raw.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^[^A-Za-z0-9]+/, '').slice(0, 56)
+  const baseId = sanitizeId(customInheritId.value.trim()) || sanitizeId(pid) || 'base_graph'
   const existingIds = new Set(props.inheritedGraphs.map(g => g.inherit_id))
-  let uniqueId = baseId || 'base_graph'
+  let uniqueId = baseId
   let n = 2
   while (existingIds.has(uniqueId)) uniqueId = `${baseId}_${n++}`
   const scopesList = customInheritScopes.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
@@ -1049,7 +1091,7 @@ const topologySummary = computed(() => {
                   :id="`inspector-ext-id-${selectedExtractIndex}`"
                   :value="current.units[selectedExtractIndex]!.unit_id"
                   :disabled="locked"
-                  @change="renameUnitId(selectedExtractIndex, ($event.target as HTMLInputElement).value)"
+                  @change="renameUnitId(selectedExtractIndex, ($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
                 />
               </div>
             </div>

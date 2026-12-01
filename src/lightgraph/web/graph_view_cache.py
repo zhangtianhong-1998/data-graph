@@ -47,6 +47,18 @@ def clear_graph_views() -> None:
         _pending.clear()
 
 
+def clear_project_graph_views(project_root: Path) -> None:
+    """Evict cached views and queued disk writes belonging to a deleted project."""
+    from lightgraph.construction.paths import io_path
+
+    prefix = io_path(project_root)
+    with _lock:
+        for token in [tok for tok, (directory, _key) in _pending.items() if io_path(directory).is_relative_to(prefix)]:
+            _pending.pop(token, None)
+            _views.pop(token, None)
+        _views.clear()
+
+
 def flush_graph_views(timeout: float = 30) -> None:
     with _lock:
         writer = _writer
@@ -169,7 +181,7 @@ def _read_disk(directory: Path, key: dict):
 def _write_disk(directory: Path, key: dict, value: tuple[dict, str]) -> None:
     from lightgraph.construction.paths import io_path
     directory = io_path(directory)
-    if directory.is_symlink():
+    if directory.is_symlink() or not directory.parent.is_dir():
         return
     directory.mkdir(exist_ok=True)
     graph, generation = value
@@ -227,7 +239,9 @@ def _drain_writes() -> None:
                 _writer = None
                 return
             token, (directory, key) = _pending.popitem(last=False)
-            value = _views[token]
+            value = _views.get(token)
+        if value is None:
+            continue
         try:
             _write_disk(directory, key, value)
         except (OSError, TypeError, ValueError, RecursionError):

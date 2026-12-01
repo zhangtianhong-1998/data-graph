@@ -1259,6 +1259,11 @@ class RunManager:
             return {"unit_id": node_key, **res}
 
         def run_unit(unit):
+            if cancel_event.is_set():
+                with entry["state_lock"]:
+                    units_state[unit.unit_id].update(status="cancelled", error_code="run_cancelled", updated_at=_now())
+                    save_workflow_state(config.output_dir, wf_state)
+                return {"unit_id": unit.unit_id, "status": "cancelled", "cleanup_status": "completed"}
             unit_out = unit_output_path(config.output_dir, unit.unit_id, rid)
             unit_out.mkdir(parents=True, exist_ok=True)
             copy_frozen_inheritance(Path(config.output_dir) / "construction", unit_out / "construction")
@@ -1441,7 +1446,8 @@ class RunManager:
                                     save_workflow_state(config.output_dir, wf_state)
 
                                     def count_review_call():
-                                        merge_nodes_state[mid]['model_calls'] += 1
+                                        with entry['state_lock']:
+                                            merge_nodes_state[mid]['model_calls'] += 1
 
                                     def load_overlap_index(item):
                                         uid = item['contributor_id']
@@ -1725,6 +1731,7 @@ class RunManager:
         with self._launch(pid):
             project, runs = self._paths(pid)
             config = self.workspace.resolved_config(pid).model_copy(deep=True)
+            validate_environment_credentials(config.sources, source_credentials)
             if not config.workflow or not config.workflow.enabled:
                 raise LightGraphError("workflow_not_enabled")
             if not any(u.unit_id == unit_id for u in config.workflow.units):

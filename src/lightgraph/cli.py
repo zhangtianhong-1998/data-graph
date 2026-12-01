@@ -61,7 +61,10 @@ def parser():
     c.add_argument('config')
     c.add_argument('query', nargs='?')
     c.add_argument('--sync', action='store_true', help='先更新当前图谱的检索索引')
-    c.add_argument('--mode', choices=('search', 'drilldown', 'auto', 'dimensional', 'traverse', 'hierarchy'))
+    c.add_argument('--mode', choices=('search', 'drilldown', 'auto', 'dimensional', 'traverse', 'hierarchy', 'subgraph'))
+    c.add_argument('--max-subgraphs', type=int, help='subgraph 模式下最多返回的候选子图数量')
+    c.add_argument('--no-data-bindings', dest='include_data_bindings', action='store_false', default=None,
+                   help='subgraph 模式下仅返回逻辑拓扑，不附带物理表与列过滤绑定')
     c.add_argument('--field', choices=('all', 'name', 'description'))
     c.add_argument('--method', choices=('hybrid', 'keyword', 'vector'))
     c.add_argument('--node-id', help='精确查找节点，配合 --hops 可展开邻域')

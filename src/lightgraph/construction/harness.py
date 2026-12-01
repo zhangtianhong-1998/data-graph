@@ -294,21 +294,25 @@ def _base_profile(options, home):
         raise LightGraphError("harness_profile_inspection_failed") from exc
 
 
+_SDK_IMPORT_LOCK = threading.Lock()
+
+
 def _sdk_factory(options: HarnessOptions):
     """Load the official SDK from an installation or explicitly selected checkout."""
-    source = None
-    if options.sdk_source:
-        source = str(Path(options.sdk_source).resolve())
-        if not (Path(source) / "deepseek_harness" / "__init__.py").is_file():
-            raise LightGraphError("harness_sdk_source_invalid")
-        sys.path.insert(0, source)
-    try:
-        return import_module("deepseek_harness").DeepSeekHarness
-    except ImportError as exc:
-        raise LightGraphError("harness_sdk_unavailable") from exc
-    finally:
-        if source:
-            sys.path.remove(source)
+    with _SDK_IMPORT_LOCK:
+        source = None
+        if options.sdk_source:
+            source = str(Path(options.sdk_source).resolve())
+            if not (Path(source) / "deepseek_harness" / "__init__.py").is_file():
+                raise LightGraphError("harness_sdk_source_invalid")
+            sys.path.insert(0, source)
+        try:
+            return import_module("deepseek_harness").DeepSeekHarness
+        except ImportError as exc:
+            raise LightGraphError("harness_sdk_unavailable") from exc
+        finally:
+            if source and source in sys.path:
+                sys.path.remove(source)
 
 
 def run_goal(goal: str, config_path: str | Path, workspace: str | Path,
@@ -407,7 +411,10 @@ def run_goal(goal: str, config_path: str | Path, workspace: str | Path,
             # SDK notification subscriptions wait without a deadline. Close the
             # runtime through its graceful shutdown/terminate/kill lifecycle.
             while not stop.wait(0.1):
-                drain_requests()
+                try:
+                    drain_requests()
+                except Exception:
+                    pass
                 reason = ("cancelled" if cancel_requested and cancel_requested() else
                           "time_budget_exhausted" if time.monotonic() >= deadline else None)
                 if reason:

@@ -113,8 +113,24 @@ class QueryMentions(StrictModel):
         # Small parsers sometimes repeat a background clause as polite framing.
         # Drop that redundant annotation, never a substantive condition.
         framing = [s for s in self.framing if not any(s in span for span in aside)]
-        if any(frame in span or span in frame for frame in framing for span in substantive + aside):
+        all_substantive = substantive + aside
+        if any(span in frame for frame in framing for span in all_substantive):
             return None
+        # Mask substantive/aside spans first; a short particle like '的' is valid framing
+        # when it genuinely appears outside entity names (e.g. '请问美的集团今年的销售收入是多少'),
+        # while still rejecting framing tokens stolen strictly from inside an entity name.
+        occupied_chars = bytearray(len(question))
+        for span in all_substantive:
+            for hit in re.finditer(re.escape(span), question):
+                occupied_chars[hit.start():hit.end()] = b'\x01' * len(span)
+        for frame in framing:
+            if any(frame in span for span in all_substantive):
+                has_free_occurrence = any(
+                    not any(occupied_chars[h.start():h.end()])
+                    for h in re.finditer(re.escape(frame), question)
+                )
+                if not has_free_occurrence:
+                    return None
         if any(not term.strip() or term != term.strip() or term not in scope.text
                for scope in self.scopes for term in (scope.dimension, scope.value)):
             return None

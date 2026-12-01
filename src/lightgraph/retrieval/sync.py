@@ -105,7 +105,7 @@ def _observations(item, key_names=()):
                        'properties': support.get('properties', {}),
                        'evidence_refs': refs, 'source_tables': tables, 'scopes': scopes,
                        **{key: support[key] for key in ('observation_id', 'label', 'description', 'english_name', 'property_observations',
-                           'aliases', 'row_context', 'source_row_witness', 'provenance',
+                           'aliases', 'row_context', 'source_row_witness', 'provenance', 'original_key_values', 'original_key_types',
                            'execution_origins', 'lookup_matches', 'endpoint_origins', 'identity_origins', 'identity_basis',
                            'identity_decision_refs', 'identity_decision_members', 'identity_decision_endpoints',
                            'identity_approval_ref', 'reviewed_input_node_id', 'overlap_pattern_id',

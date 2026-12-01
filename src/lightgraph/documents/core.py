@@ -166,8 +166,8 @@ def load_document(path: str | Path, *, text: str | None = None, max_bytes: int =
     paths={'/'.join(s.heading_path) for s in sections}
     if set(overrides)-paths:
         raise LightGraphError('unknown_document_section_binding')
-    for section in sections:
-        ancestors=[s for s in sections if len(s.heading_path)<len(section.heading_path)
+    for sec_idx, section in enumerate(sections):
+        ancestors=[s for s in sections[:sec_idx] if len(s.heading_path)<len(section.heading_path)
                    and section.heading_path[:len(s.heading_path)]==s.heading_path]
         parent=ancestors[-1] if ancestors else None
         inherited_scope=(parent.scope if parent and parent.scope is not None else scope)

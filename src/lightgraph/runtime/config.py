@@ -464,6 +464,9 @@ class WorkflowConfig(StrictModel):
             raise ValueError("duplicate_workflow_node_id")
         known_sources = set(all_ids)
         known_targets = set(merge_ids) | {"output"}
+        edge_ids = [edge.edge_id for edge in self.edges]
+        if len(set(edge_ids)) != len(edge_ids):
+            raise ValueError("duplicate_workflow_edge_id")
         adj: dict[str, list[str]] = {nid: [] for nid in known_sources}
         for edge in self.edges:
             if edge.source not in known_sources:

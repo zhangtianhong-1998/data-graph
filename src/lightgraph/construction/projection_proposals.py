@@ -488,7 +488,7 @@ class _Observation:
     identity_boundary: str | None = None
 
 
-def _has_distinct_name_binding(node, definition, binding, own, label):
+def _has_distinct_name_binding(node, definition, binding, own, label, *, distinct_label_cols=frozenset()):
     """Allow an independent label column or a composite (code, name) key with a distinct code."""
     names = definition.get('key_names') or []
     identity = node.get('identity') or {}
@@ -506,7 +506,7 @@ def _has_distinct_name_binding(node, definition, binding, own, label):
                             if col != label_col and name in identity]
             if not other_values or any(value == label for value in other_values):
                 return False
-        elif label in (str(value) for value in identity.values()):
+        elif label in (str(value) for value in identity.values()) and label_col not in distinct_label_cols:
             return False
     return True
 
@@ -523,7 +523,7 @@ def _conditions(support, *, include_row_witness=True):
                       support.get('source_row_witness') if include_row_witness else None, protected])
 
 
-def _observation(node, definition, binding, index, own, *, layouts=None):
+def _observation(node, definition, binding, index, own, *, layouts=None, distinct_label_cols=frozenset()):
     result = _Observation(node)
     all_supports = node.get('supports') or []
     labels = {s.get('observed_label') or s.get('label') for s in all_supports}
@@ -538,7 +538,9 @@ def _observation(node, definition, binding, index, own, *, layouts=None):
         result.interpretations = {token for kind, token in authorities if kind == 'interpretation'}
         result.registries = {token for kind, token in authorities if kind in {'registry', 'interpretation'}}
     if (not own or not all(_own_support(s, binding.contributor_id) for s in all_supports)
-            or not _has_distinct_name_binding(node, definition, binding, own, result.label)):
+            or not _has_distinct_name_binding(
+                node, definition, binding, own, result.label, distinct_label_cols=distinct_label_cols,
+            )):
         result.reason = 'unverified_name_or_other_bindings'
         return result
     names = definition['key_names']
@@ -609,6 +611,8 @@ def _by_key(binding, data):
     _, families, _, entities, _ = index
     by_key = defaultdict(list)
     definition = entities.get(binding.entity_type, {})
+    matched_nodes = []
+    distinct_label_cols: set[str] = set()
     for node in families[binding.entity_type]:
         own = []
         for support in node.get('supports', ()):
@@ -621,7 +625,19 @@ def _by_key(binding, data):
             if cells is None:
                 # A partially typed competitor may be another copy of a selected value.
                 return None
-            by_key[cells].append(_observation(node, definition, binding, index, own, layouts=layouts))
+            matched_nodes.append((cells, node, own))
+            id_values = {str(v) for v in (node.get('identity') or {}).values()}
+            for support in own:
+                lcol = (support.get('provenance') or {}).get('label_column')
+                lbl = support.get('observed_label') or support.get('label')
+                if (isinstance(lcol, str) and lcol and lcol not in binding.key_columns
+                        and isinstance(lbl, str) and lbl.strip() and lbl not in id_values):
+                    distinct_label_cols.add(lcol)
+    frozen_distinct = frozenset(distinct_label_cols)
+    for cells, node, own in matched_nodes:
+        by_key[cells].append(
+            _observation(node, definition, binding, index, own, layouts=layouts, distinct_label_cols=frozen_distinct)
+        )
     return by_key
 
 

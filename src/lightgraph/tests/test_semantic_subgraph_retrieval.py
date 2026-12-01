@@ -636,3 +636,629 @@ def test_deliverable_context_pack_topk_hierarchy_drilldown_def_stripping_q97_and
     assert '二类' in q88['subgraph']['unresolved_terms']
 
 
+def test_p0_0_subgraph_context_compatibility_hierarchy_orientation_caliber_and_bindings(tmp_path):
+    """Regression suite for P0-0 retrieval, context-pack, definitions, mentions, and CLI fixes."""
+    import json
+    from lightgraph.cli import parser as build_parser
+    from lightgraph.retrieval.agent_context import agent_context
+    from lightgraph.retrieval.definitions import definitions_for_answer
+    from lightgraph.retrieval.mentions import QueryMentions
+    from lightgraph.retrieval.path_evidence import grounds_slot
+
+    # 1) CLI parser accepts --mode subgraph, --max-subgraphs, and --no-data-bindings.
+    parsed_cli = build_parser().parse_args([
+        'retrieve-subgraph', 'cfg.yaml', '中国区收入', '--mode', 'subgraph', '--max-subgraphs', '2', '--no-data-bindings',
+    ])
+    assert parsed_cli.mode == 'subgraph'
+    assert parsed_cli.max_subgraphs == 2
+    assert parsed_cli.include_data_bindings is False
+
+    # 2) QueryMentions does not invalidate '美的集团' when particle '的' also appears outside entity in framing,
+    #    while still rejecting framing that steals characters exclusively from inside the entity.
+    valid_qm = QueryMentions.model_validate({
+        'mentions': ['美的集团'],
+        'target': '销售收入',
+        'constraints': [],
+        'framing': ['的'],
+        'intent': 'search',
+        'overview_metric': None,
+        'scopes': [],
+        'background': [],
+        'exclusions': [],
+        'equivalents': [],
+    })
+    assert valid_qm.verified('美的集团的销售收入') is not None
+    stolen_qm = QueryMentions.model_validate({
+        'mentions': ['美的集团'],
+        'target': '收入',
+        'constraints': [],
+        'framing': ['的'],
+        'intent': 'search',
+        'overview_metric': None,
+        'scopes': [],
+        'background': [],
+        'exclusions': [],
+        'equivalents': [],
+    })
+    assert stolen_qm.verified('查询美的集团收入') is None
+
+    # 3) grounds_slot honors node-level display_name when support observation omits label.
+    assert grounds_slot(
+        {'id': 'n1', 'display_name': '华东大区', 'identity': {'code': 'R_EAST'}},
+        {'properties': {}},
+        {'text': '华东大区', 'match': 'exact', 'candidates': [{'node_id': 'n1'}]},
+    ) is True
+
+    # 4) Build a multi-context, multi-caliber, composite-key graph for end-to-end subgraph & definitions verification.
+    ctx_a = {'status': 'scoped', 'dimensions': {'project': 'Alpha'}}
+    ctx_b = {'status': 'scoped', 'dimensions': {'project': 'Beta'}}
+    ctx_g = {'status': 'global', 'dimensions': {}}
+    graph = {
+        'support_visibility_version': 1,
+        'definitions': {
+            'entities': [
+                {'type': 'region', 'key_names': ['tenant_key', 'region_key'], 'description': '销售大区架构'},
+                {'type': 'repoffice', 'key_names': ['repoffice_code'], 'description': '下辖代表处'},
+                {'type': 'metric', 'key_names': ['metric_code'], 'description': '经营指标口径'},
+                {'type': 'bridge_hub', 'key_names': ['hub_code'], 'description': '中转桥接项'},
+                {'type': 'secret_entity', 'key_names': ['sec_code'], 'description': '受限财务专有实体'},
+            ],
+            'relations': [
+                {'type': 'region_child_of', 'source_type': 'region', 'target_type': 'region',
+                 'hierarchy_orientation': 'child_to_parent', 'description': '下级归属上级大区'},
+                {'type': 'region_has_repoffice', 'source_type': 'region', 'target_type': 'repoffice',
+                 'hierarchy_orientation': 'parent_to_child', 'description': '大区下辖代表处'},
+                {'type': 'metric_by_repoffice', 'source_type': 'metric', 'target_type': 'repoffice',
+                 'hierarchy_orientation': 'none', 'description': '按代表处统计指标'},
+                {'type': 'region_metric', 'source_type': 'region', 'target_type': 'metric',
+                 'hierarchy_orientation': 'none', 'description': '大区关联指标'},
+                {'type': 'bridge_rel', 'source_type': 'region', 'target_type': 'bridge_hub',
+                 'hierarchy_orientation': 'none', 'description': '大区关联中转'},
+                {'type': 'bridge_to_metric', 'source_type': 'bridge_hub', 'target_type': 'metric',
+                 'hierarchy_orientation': 'none', 'description': '中转关联指标'},
+            ],
+        },
+        'nodes': [
+            # Composite key where physical column order (r_col, t_col) differs from sorted key_names (region_key, tenant_key)!
+            {
+                'id': 'n_east', 'type': 'region',
+                'identity': {'region_key': 'R_EAST', 'tenant_key': 'T_HQ'},
+                'identity_types': {'region_key': 'text', 'tenant_key': 'text'},
+                'supports': [{
+                    'scope_ref': 'public', 'label': '华东区', 'business_context': ctx_a, 'properties': {},
+                    'original_key_values': {'r_col': 'R_EAST', 't_col': 'T_HQ'},
+                    'provenance': {
+                        'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                        'key_columns': ['r_col', 't_col'], 'label_column': 'r_name',
+                    },
+                }],
+            },
+            {
+                'id': 'n_south', 'type': 'region',
+                'identity': {'region_key': 'R_SOUTH', 'tenant_key': 'T_HQ'},
+                'identity_types': {'region_key': 'text', 'tenant_key': 'text'},
+                'supports': [{
+                    'scope_ref': 'public', 'label': '华南区', 'business_context': ctx_a, 'properties': {},
+                    'original_key_values': {'r_col': 'R_SOUTH', 't_col': 'T_HQ'},
+                    'provenance': {
+                        'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                        'key_columns': ['r_col', 't_col'], 'label_column': 'r_name',
+                    },
+                }],
+            },
+            {
+                'id': 'n_west_beta', 'type': 'region',
+                'identity': {'region_key': 'R_WEST', 'tenant_key': 'T_HQ'},
+                'identity_types': {'region_key': 'text', 'tenant_key': 'text'},
+                'supports': [{
+                    'scope_ref': 'public', 'label': '西北区', 'business_context': ctx_b, 'properties': {},
+                    'original_key_values': {'r_col': 'R_WEST', 't_col': 'T_HQ'},
+                    'provenance': {
+                        'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                        'key_columns': ['r_col', 't_col'], 'label_column': 'r_name',
+                    },
+                }],
+            },
+            {
+                'id': 'n_hq_parent', 'type': 'region',
+                'identity': {'region_key': 'R_CHINA', 'tenant_key': 'T_HQ'},
+                'identity_types': {'region_key': 'text', 'tenant_key': 'text'},
+                'supports': [{
+                    'scope_ref': 'public', 'label': '全国总部', 'business_context': ctx_a, 'properties': {},
+                    'original_key_values': {'r_col': 'R_CHINA', 't_col': 'T_HQ'},
+                    'provenance': {
+                        'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'},
+                        'key_columns': ['r_col', 't_col'], 'label_column': 'r_name',
+                    },
+                }],
+            },
+            {
+                'id': 'n_rep_sh', 'type': 'repoffice', 'identity': {'repoffice_code': 'SH'},
+                'supports': [{'scope_ref': 'public', 'label': '上海代表处', 'business_context': ctx_g, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'}, 'key_columns': ['rep_code']}}],
+            },
+            {
+                'id': 'n_rep_gz', 'type': 'repoffice', 'identity': {'repoffice_code': 'GZ'},
+                'supports': [{'scope_ref': 'public', 'label': '广州代表处', 'business_context': ctx_g, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'}, 'key_columns': ['rep_code']}}],
+            },
+            {
+                'id': 'n_rep_other1', 'type': 'repoffice', 'identity': {'repoffice_code': 'O1'},
+                'supports': [{'scope_ref': 'public', 'label': '海外代表处一', 'business_context': ctx_g, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'}, 'key_columns': ['rep_code']}}],
+            },
+            {
+                'id': 'n_rep_other2', 'type': 'repoffice', 'identity': {'repoffice_code': 'O2'},
+                'supports': [{'scope_ref': 'public', 'label': '海外代表处二', 'business_context': ctx_g, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'}, 'key_columns': ['rep_code']}}],
+            },
+            # Two same-kind competitive caliber metrics ('销售收入(含税)' vs '销售收入(不含税)')
+            {
+                'id': 'n_rev_incl', 'type': 'metric', 'identity': {'metric_code': 'REV_INCL'},
+                'supports': [{'scope_ref': 'public', 'label': '销售收入(含税)', 'business_context': ctx_a, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'}, 'key_columns': ['m_code']}}],
+            },
+            {
+                'id': 'n_rev_excl', 'type': 'metric', 'identity': {'metric_code': 'REV_EXCL'},
+                'supports': [{'scope_ref': 'public', 'label': '销售收入(不含税)', 'business_context': ctx_a, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'}, 'key_columns': ['m_code']}}],
+            },
+            # Incompatible 2-hop bridge test nodes: n_east --(Alpha)--> n_bad_hub --(Beta)--> n_iso_metric
+            {
+                'id': 'n_bad_hub', 'type': 'bridge_hub', 'identity': {'hub_code': 'H_BAD'},
+                'supports': [
+                    {'scope_ref': 'public', 'label': '跨项目桥接点', 'business_context': ctx_a, 'properties': {},
+                     'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_bridge'}, 'key_columns': ['h_code']}},
+                    {'scope_ref': 'public', 'label': '跨项目桥接点', 'business_context': ctx_b, 'properties': {},
+                     'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_bridge'}, 'key_columns': ['h_code']}},
+                ],
+            },
+            {
+                'id': 'n_iso_metric', 'type': 'metric', 'identity': {'metric_code': 'M_BETA'},
+                'supports': [{'scope_ref': 'public', 'label': '专项毛利', 'business_context': ctx_b, 'properties': {},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_beta'}, 'key_columns': ['m_code']}}],
+            },
+            # Restricted-scope entity for definitions authorization check
+            {
+                'id': 'n_sec', 'type': 'secret_entity', 'identity': {'sec_code': 'S1'},
+                'supports': [
+                    {'scope_ref': 'public', 'label': '公开壳', 'business_context': ctx_a, 'properties': {},
+                     'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_sec'}, 'key_columns': ['s_code']}},
+                    {'scope_ref': 'finance', 'label': '机密核', 'business_context': ctx_a, 'properties': {},
+                     'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_sec'}, 'key_columns': ['s_code']}},
+                ],
+            },
+        ],
+        'edges': [
+            # Upward child_of edge: 华东区 -> 全国总部 (must NEVER be returned as downward child of 华东区!)
+            {'id': 'e_up', 'type': 'region_child_of', 'source': 'n_east', 'target': 'n_hq_parent',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'},
+                                          'source_key_columns': ['r_col'], 'target_key_columns': ['p_col']}}]},
+            # True subordinate repoffices for 华东区 and 华南区
+            {'id': 'e_east_sh', 'type': 'region_has_repoffice', 'source': 'n_east', 'target': 'n_rep_sh',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'},
+                                          'source_key_columns': ['r_col'], 'target_key_columns': ['rep_code']}}]},
+            {'id': 'e_south_gz', 'type': 'region_has_repoffice', 'source': 'n_south', 'target': 'n_rep_gz',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_dim'},
+                                          'source_key_columns': ['r_col'], 'target_key_columns': ['rep_code']}}]},
+            # Fact-slice metric edges to 4 repoffices (higher count than 1, must NOT hijack 华东区各代表处!)
+            *[
+                {'id': f'e_m_rep_{i}', 'type': 'metric_by_repoffice', 'source': 'n_rev_incl', 'target': target_rep,
+                 'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                               'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                                              'source_key_columns': ['m_code'], 'target_key_columns': ['rep_code']}}]}
+                for i, target_rep in enumerate(('n_rep_sh', 'n_rep_gz', 'n_rep_other1', 'n_rep_other2'))
+            ],
+            # Same-kind caliber edges: 华东区 connected to BOTH 销售收入(含税) and 销售收入(不含税)
+            {'id': 'e_east_incl', 'type': 'region_metric', 'source': 'n_east', 'target': 'n_rev_incl',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                                          'source_key_columns': ['r_col', 't_col'], 'target_key_columns': ['m_code']}}]},
+            {'id': 'e_east_excl', 'type': 'region_metric', 'source': 'n_east', 'target': 'n_rev_excl',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'fact_sales'},
+                                          'source_key_columns': ['r_col', 't_col'], 'target_key_columns': ['m_code']}}]},
+            # Incompatible business_context 2-hop chain: Alpha -> H_BAD -> Beta
+            {'id': 'e_bad_1', 'type': 'bridge_rel', 'source': 'n_east', 'target': 'n_bad_hub',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_a, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_bridge'},
+                                          'source_key_columns': ['r_col'], 'target_key_columns': ['h_code']}}]},
+            {'id': 'e_bad_2', 'type': 'bridge_to_metric', 'source': 'n_bad_hub', 'target': 'n_iso_metric',
+             'supports': [{'scope_ref': 'public', 'business_context': ctx_b, 'properties': {},
+                           'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 't_bridge'},
+                                          'source_key_columns': ['h_code'], 'target_key_columns': ['m_code']}}]},
+        ],
+    }
+    sync_graph_to_retrieval(graph, tmp_path)
+    retriever = SubgraphRetriever(tmp_path)
+
+    # A) Incompatible business_context 2-hop path (Alpha + Beta) MUST NOT form a false connected bridge!
+    incompat = RetrieveSubgraphRequest(mode='subgraph', query='华东区专项毛利').run(retriever, ['public'])
+    assert incompat['subgraph']['connectivity'] == 'disconnected'
+    assert 'n_bad_hub' not in {n['id'] for n in incompat['nodes']}
+
+    # B) Multi-caliber same-kind Top-K + composite PK filter bindings + hierarchy drill-down without metric hijacking!
+    caliber = RetrieveSubgraphRequest(
+        mode='subgraph', query='华东区各代表处销售收入', max_subgraphs=3, business_context={'project': 'Alpha'},
+    ).run(retriever, ['public'])
+    assert len(caliber['subgraphs']) == 2
+    chosen_metric_names = {
+        next(e['name'] for e in sg['entities'] if e['kind'] == 'metric')
+        for sg in caliber['subgraphs']
+    }
+    assert chosen_metric_names == {'销售收入(含税)', '销售收入(不含税)'}
+    assert '销售收入(' in caliber['subgraphs'][1]['difference_note']
+    # Hierarchy expansion expands from 华东区 -> 上海代表处 (NOT metric -> 4 global repoffices!)
+    exps = caliber['subgraphs'][0]['hierarchy_expansions']
+    assert len(exps) == 1
+    assert exps[0]['from_name'] == '华东区'
+    assert {s['name'] for s in exps[0]['samples']} == {'上海代表处'}
+    # Composite key filter binding preserves exact physical column mapping {'r_col': 'R_EAST', 't_col': 'T_HQ'}!
+    fb_map = {fb['entity']: fb['values'] for fb in caliber['subgraphs'][0]['data_bindings'][0]['filter_bindings']}
+    assert fb_map['华东区'] == {'r_col': 'R_EAST', 't_col': 'T_HQ'}
+
+    # C) Homogeneous upward child_of edge is NEVER inverted into downward drill-down, and multi-region keeps BOTH anchors!
+    multi_reg = RetrieveSubgraphRequest(mode='subgraph', query='华东区和华南区各代表处').run(retriever, ['public'])
+    exp_by_from = {e['from_name']: {s['name'] for s in e['samples']} for e in multi_reg['subgraphs'][0]['hierarchy_expansions']}
+    assert exp_by_from == {'华东区': {'上海代表处'}, '华南区': {'广州代表处'}}
+    upward_probe = retriever.index.expand_kind_from_anchors(
+        ['n_east'], ['region'], scopes=retriever.authorized_cohorts(['public'], None),
+    )
+    assert upward_probe == []
+
+    # D) include_data_bindings=False strips ALL physical table names from nodes, edges, subgraphs, and agent_context,
+    #    while agent_context keeps selection, subgraphs, narrative without duplicating markdown_context/yaml_context!
+    logic_pack = RetrieveSubgraphRequest(
+        mode='subgraph', query='华东区销售收入', include_data_bindings=False, business_context={'project': 'Alpha'},
+    ).run(retriever, ['public'])
+    assert 'fact_sales' not in json.dumps(logic_pack['nodes'], ensure_ascii=False)
+    assert 'fact_sales' not in json.dumps(logic_pack['edges'], ensure_ascii=False)
+    ctx_obj = agent_context(logic_pack)
+    assert ctx_obj['selection'] == {'project': 'Alpha'}
+    assert 'markdown_context' not in ctx_obj and 'yaml_context' not in ctx_obj
+    assert 'fact_sales' not in json.dumps(ctx_obj, ensure_ascii=False)
+
+    # E) definitions_for_answer under business_context={'project': 'Alpha'} keeps public 'region' description
+    #    (even though 'region' also has instances in project='Beta'!) while still blocking 'secret_entity' from public-only callers!
+    req_public = RetrieveSubgraphRequest(mode='subgraph', query='华东区，专有', business_context={'project': 'Alpha'})
+    defs_public = req_public.run(retriever, ['public']).get('type_definitions') or []
+    def_types_public = {d['type'] for d in defs_public}
+    assert 'region' in def_types_public
+    assert 'secret_entity' not in def_types_public
+    defs_finance = req_public.run(retriever, ['public', 'finance']).get('type_definitions') or []
+    assert 'secret_entity' in {d['type'] for d in defs_finance}
+
+
+def test_ict_round2_real_benchmark_regressions_unfiltered_pollution_and_anchor_drift(tmp_path):
+    """End-to-end structural regression covering all Round-2 15-query real-data failure topologies:
+    - Q#123/#97/#434/#88: '中国区' compound with prefix traps ('中国区收入激励') + vector trap ('西青区') +
+      parenthetical type-description traps ('（中国区）', '（分销售模式）') + unscoped global dimension axis
+      ('indicator_has_dimension_office/repoffice' with foreign offices '科特迪瓦', '塞内加尔', '约旦').
+    - Q#373: 'ISP与传媒军团(L1)' exact candidates MUST NEVER drift to 'ISP与互联网军团(L1)' during Steiner selection.
+    - Q#16: '亚太数通存储光收入' MUST NOT eat '数' into single-char suffix leaving '通存储光'.
+    - Q#219: 'SSD 部件1-5月收入及销毛' preserves internal space in 'SSD 部件' and diversifies across duplicate '收入' clones.
+    - Q#434 & Q#442: '当前' and '对比' stripped as modifiers; corroborated alias beats opaque alias without 680-item bloat.
+    """
+    import json
+    import numpy as np
+
+    class _Round2TrapEmbedder:
+        dim = 12
+
+        def _vec(self, text: str) -> np.ndarray:
+            t = text.lower()
+            v = np.zeros(self.dim, dtype=np.float32)
+            if '中国区' in t:
+                v[0] = 0.80
+                v[1] = 0.60
+            elif '西青区' in t:
+                v[0] = 0.83
+                v[1] = 0.55  # high cosine (~0.99) with '中国区' if stem fallback were missing!
+            elif '崇明区' in t:
+                v[0] = 0.78
+                v[1] = 0.62
+            elif '中国' in t:
+                v[0] = 0.92
+                v[2] = 0.39
+            if '亚太' in t:
+                v[2] = 1.0
+            if 'isp' in t or '军团' in t:
+                v[3] = 0.90
+                v[4] = 0.43  # 'ISP与互联网军团(L1)' shares strong vector similarity with 'ISP与传媒军团(L1)'!
+            if 'ott' in t:
+                v[4] = 1.0
+            if '部件' in t or 'ssd' in t:
+                v[5] = 0.85
+                v[6] = 0.52
+            if '收入' in t or 'ytd' in t:
+                v[7] = 1.0
+            if '销毛' in t:
+                v[8] = 1.0
+            if '分销' in t:
+                v[9] = 1.0
+            if '订货' in t or '数字政府' in t:
+                v[10] = 1.0
+            n = float(np.linalg.norm(v))
+            if n == 0.0:
+                v[-1] = 1.0
+                return v
+            return v / n
+
+        def embed(self, texts):
+            return np.stack([self._vec(t) for t in texts])
+
+        def embed_queries(self, texts):
+            return self.embed(texts)
+
+    def _mk_node(nid, kind, code_k, code_v, label, tbl='income_adv_f', kcol='code', aliases=None):
+        props = {'aliases': list(aliases)} if aliases else {}
+        return {
+            'id': nid,
+            'type': kind,
+            'identity': {code_k: code_v},
+            'identity_types': {code_k: 'text'},
+            'supports': [{
+                'scope_ref': 'public',
+                'label': label,
+                **({'aliases': list(aliases)} if aliases else {}),
+                'properties': props,
+                'provenance': {
+                    'source': {'source_id': 'gauss', 'schema': 'dm_fin', 'table': tbl},
+                    'key_columns': [kcol],
+                    'label_column': f'{kcol}_name',
+                },
+            }],
+        }
+
+    def _mk_edge(eid, rel, src, dst, tbl='income_adv_f', sk='src_c', tk='dst_c'):
+        return {
+            'id': eid,
+            'type': rel,
+            'source': src,
+            'target': dst,
+            'supports': [{
+                'scope_ref': 'public',
+                'properties': {},
+                'provenance': {
+                    'source': {'source_id': 'gauss', 'schema': 'dm_fin', 'table': tbl},
+                    'source_key_columns': [sk],
+                    'target_key_columns': [tk],
+                },
+            }],
+        }
+
+    foreign_reps = [
+        ('n_rep_ci', 'CI', '科特迪瓦代表处'),
+        ('n_rep_cr', 'CR', '哥斯达黎加代表处'),
+        ('n_rep_kr', 'KR', '韩国代表处'),
+        ('n_rep_sn', 'SN', '塞内加尔代表处'),
+        ('n_rep_jo', 'JO', '约旦代表处'),
+        ('n_rep_pe', 'PE', '秘鲁代表处'),
+        ('n_rep_br', 'BR', '巴西代表处'),
+        ('n_rep_mx', 'MX', '墨西哥代表处'),
+        ('n_rep_za', 'ZA', '南非代表处'),
+        ('n_rep_eg', 'EG', '埃及代表处'),
+        ('n_rep_bj', 'BJ', '北京代表处'),
+        ('n_rep_gd', 'GD', '广东代表处'),
+    ]
+    foreign_offices = [
+        ('n_off_sn', 'OSN', '塞内加尔办事处'),
+        ('n_off_jo', 'OJO', '约旦办事处'),
+    ]
+
+    graph = {
+        'support_visibility_version': 1,
+        'definitions': {
+            'entities': [
+                {'type': 'region', 'key_names': ['region_code'], 'description': '地区部（二级组织架构）'},
+                {'type': 'country', 'key_names': ['country_code'], 'description': '国家'},
+                {'type': 'repoffice', 'key_names': ['repoffice_code'], 'description': '代表处'},
+                {'type': 'office', 'key_names': ['office_code'], 'description': '办事处'},
+                {'type': 'ebg_speedway', 'key_names': ['speedway_code'], 'description': '赛道片区'},
+                # Parenthetical traps from real ICT2 entity descriptions:
+                {'type': 'ch_product3_lv2', 'key_names': ['ch2_code'], 'description': '三产业二级维度轴（中国区）'},
+                {'type': 'sales_mode', 'key_names': ['sm_code'], 'description': '销售模式明细（分销售模式）'},
+                {'type': 'domtc_industry', 'key_names': ['dind_code'], 'description': '中国区行业（业务部/拓展部两级）'},
+                {'type': 'indicator', 'key_names': ['ind_code'], 'description': '经营指标'},
+                {'type': 'report_item', 'key_names': ['ri_code'], 'description': '核算报表项'},
+                {'type': 'measure', 'key_names': ['m_code'], 'description': '度量期间口径'},
+                {'type': 'enterprise_cust_class', 'key_names': ['cg_code'], 'description': '企业客户群'},
+                {'type': 'industry', 'key_names': ['ind_lv_code'], 'description': '行业层级'},
+                {'type': 'focus_industry', 'key_names': ['fi_code'], 'description': '重点行业'},
+                {'type': 'product_lv4', 'key_names': ['pl4_code'], 'description': '四级产品'},
+                {'type': 'prod_list', 'key_names': ['plist_code'], 'description': '产品目录清单'},
+                {'type': 'org_group', 'key_names': ['og_code'], 'description': '专项工作组'},
+            ],
+            'relations': [
+                # Star-schema _has_dimension_ trap from real ICT2:
+                {'type': 'indicator_has_dimension_office', 'source_type': 'report_item', 'target_type': 'office',
+                 'description': '指标可按办事处筛选或分组'},
+                {'type': 'indicator_has_dimension_repoffice', 'source_type': 'report_item', 'target_type': 'repoffice',
+                 'description': '指标可按代表处筛选或分组'},
+                {'type': 'report_item_by_region', 'source_type': 'region', 'target_type': 'report_item', 'description': '按地区部统计'},
+                {'type': 'report_item_by_industry', 'source_type': 'domtc_industry', 'target_type': 'report_item', 'description': '按行业统计'},
+                {'type': 'report_item_by_sales_mode', 'source_type': 'sales_mode', 'target_type': 'report_item', 'description': '按销售模式统计'},
+                {'type': 'cust_parent_of', 'source_type': 'enterprise_cust_class', 'target_type': 'enterprise_cust_class',
+                 'hierarchy_orientation': 'parent_to_child', 'description': '客户群上下级'},
+            ],
+        },
+        'nodes': [
+            # Region & traps for '中国区' / '中国'
+            _mk_node('n_cn_region', 'region', 'region_code', 'CN_REG', '中国地区部', kcol='region_code', aliases=['中国']),
+            _mk_node('n_apac_region', 'region', 'region_code', 'APAC_REG', '亚太地区部', kcol='region_code', aliases=['亚太']),
+            _mk_node('n_cn_country', 'country', 'country_code', 'CN', '中国', tbl='country_dim', kcol='country_code'),
+            _mk_node('n_opaque_bgroup', 'org_group', 'og_code', 'BG_CN', 'B类区域工作组', kcol='og_code', aliases=['中国']),
+            _mk_node('n_cn_inc1', 'indicator', 'ind_code', 'INC_CN1', '中国区收入激励', tbl='inc_f', kcol='ind_code'),
+            _mk_node('n_cn_inc2', 'indicator', 'ind_code', 'INC_CN2', '中国区服务收入激励', tbl='inc_f', kcol='ind_code'),
+            _mk_node('n_xiqing', 'ebg_speedway', 'speedway_code', 'XQ', '西青区', kcol='speedway_code'),
+            _mk_node('n_chongming', 'ebg_speedway', 'speedway_code', 'CM', '崇明区', kcol='speedway_code'),
+            # Duplicate '收入' clones (4 indicator clones with lexicographically smaller IDs + 1 report_item hub 'n_zz_rev_hub')
+            _mk_node('n_01_rev_ind', 'indicator', 'ind_code', 'R1', '收入', tbl='ind_t1', kcol='ind_code'),
+            _mk_node('n_02_rev_ind', 'indicator', 'ind_code', 'R2', '收入', tbl='ind_t2', kcol='ind_code'),
+            _mk_node('n_03_rev_ind', 'indicator', 'ind_code', 'R3', '收入', tbl='ind_t3', kcol='ind_code'),
+            _mk_node('n_04_rev_ind', 'indicator', 'ind_code', 'R4', '收入', tbl='ind_t4', kcol='ind_code'),
+            _mk_node('n_zz_rev_hub', 'report_item', 'ri_code', 'REV', '收入', kcol='metriccode'),
+            _mk_node('n_margin_ri', 'report_item', 'ri_code', 'GM', '销毛率', kcol='metriccode', aliases=['销毛']),
+            _mk_node('n_order_ri', 'report_item', 'ri_code', 'ORD', '订货', tbl='order_f', kcol='metriccode'),
+            _mk_node('n_oem_ytd', 'measure', 'm_code', 'ytd', 'oem_ytd', kcol='measure_code', aliases=['YTD']),
+            _mk_node('n_qtd_trap', 'measure', 'm_code', 'qtd', '当前季度完成', tbl='order_f', kcol='measure_code'),
+            # Sales-mode & distribution nodes
+            _mk_node('n_dist_ind', 'domtc_industry', 'dind_code', 'DIST', '分销', kcol='dind_code'),
+            _mk_node('n_sm_coop', 'sales_mode', 'sm_code', 'SM1', '项目合作销售', kcol='sm_code'),
+            _mk_node('n_sm_agent', 'sales_mode', 'sm_code', 'SM2', '代售', kcol='sm_code'),
+            _mk_node('n_dig_gov', 'domtc_industry', 'dind_code', 'DGOV', '数字政府系统部', tbl='order_f', kcol='dind_code'),
+            # Q#373 exact 'ISP与传媒军团(L1)' vs distractor 'ISP与互联网军团(L1)'
+            _mk_node('n_isp_focus', 'focus_industry', 'fi_code', 'ISP', 'ISP', kcol='fi_code'),
+            _mk_node('n_isp_media_1', 'industry', 'ind_lv_code', 'IM1', 'ISP与传媒军团(L1)', tbl='order_f', kcol='ind_lv_code'),
+            _mk_node('n_isp_media_2', 'enterprise_cust_class', 'cg_code', 'CG_MEDIA', 'ISP与传媒军团(L1)', tbl='order_f', kcol='cg_code'),
+            _mk_node('n_isp_net_trap', 'enterprise_cust_class', 'cg_code', 'CG2014', 'ISP与互联网军团(L1)', kcol='cg_code', aliases=['ISP']),
+            _mk_node('n_ott_l2', 'enterprise_cust_class', 'cg_code', 'CG_OTT', 'OTT(L2)', kcol='cg_code', aliases=['OTT']),
+            # Q#16 & Q#219 product nodes
+            _mk_node('n_ssd_part', 'product_lv4', 'pl4_code', 'SSD_P', 'SSD 部件', kcol='pl4_code'),
+            _mk_node('n_equip_trap', 'industry', 'ind_lv_code', 'EQ_L2', '装备与部件(L2)', tbl='other_f', kcol='ind_lv_code'),
+            _mk_node('n_datacom_svc', 'prod_list', 'plist_code', 'DC_SVC', '数通网络集成服务', kcol='plist_code'),
+            *[_mk_node(nid, 'repoffice', 'repoffice_code', code, name, kcol='repoffice_code') for nid, code, name in foreign_reps],
+            *[_mk_node(nid, 'office', 'office_code', code, name, kcol='office_code') for nid, code, name in foreign_offices],
+            *[_mk_node(f'n_plist_{i}', 'prod_list', 'plist_code', f'PL{i}', f'目录产品_{i}', tbl='order_f', kcol='plist_code') for i in range(12)],
+        ],
+        'edges': [
+            # Core income_adv_f connections via n_zz_rev_hub
+            _mk_edge('e_cn_rev', 'report_item_by_region', 'n_cn_region', 'n_zz_rev_hub', sk='region_code', tk='metriccode'),
+            _mk_edge('e_apac_rev', 'report_item_by_region', 'n_apac_region', 'n_zz_rev_hub', sk='region_code', tk='metriccode'),
+            _mk_edge('e_xq_rev', 'report_item_by_speedway', 'n_xiqing', 'n_zz_rev_hub', sk='speedway_code', tk='metriccode'),
+            _mk_edge('e_cm_rev', 'report_item_by_speedway', 'n_chongming', 'n_zz_rev_hub', sk='speedway_code', tk='metriccode'),
+            _mk_edge('e_dist_rev', 'report_item_by_industry', 'n_dist_ind', 'n_zz_rev_hub', sk='dind_code', tk='metriccode'),
+            _mk_edge('e_sm1_rev', 'report_item_by_sales_mode', 'n_sm_coop', 'n_zz_rev_hub', sk='sm_code', tk='metriccode'),
+            _mk_edge('e_sm2_rev', 'report_item_by_sales_mode', 'n_sm_agent', 'n_zz_rev_hub', sk='sm_code', tk='metriccode'),
+            _mk_edge('e_ssd_rev', 'report_item_by_prod', 'n_ssd_part', 'n_zz_rev_hub', sk='pl4_code', tk='metriccode'),
+            _mk_edge('e_ssd_gm', 'report_item_by_prod', 'n_ssd_part', 'n_margin_ri', sk='pl4_code', tk='metriccode'),
+            _mk_edge('e_ytd_rev', 'report_item_by_measure', 'n_oem_ytd', 'n_zz_rev_hub', sk='measure_code', tk='metriccode'),
+            # Duplicate indicator '收入' clones have minor edges elsewhere so degree > 0
+            _mk_edge('e_ind1_x', 'ind_rel', 'n_01_rev_ind', 'n_cn_inc1', tbl='ind_t1'),
+            _mk_edge('e_ind2_x', 'ind_rel', 'n_02_rev_ind', 'n_cn_inc1', tbl='ind_t2'),
+            _mk_edge('e_ind3_x', 'ind_rel', 'n_03_rev_ind', 'n_cn_inc2', tbl='ind_t3'),
+            _mk_edge('e_ind4_x', 'ind_rel', 'n_04_rev_ind', 'n_cn_inc2', tbl='ind_t4'),
+            # Unscoped global dimension axes off n_zz_rev_hub (NO region_has_repoffice edge!)
+            *[
+                _mk_edge(f'e_rev_rep_{i}', 'indicator_has_dimension_repoffice', 'n_zz_rev_hub', nid, sk='metriccode', tk='repoffice_code')
+                for i, (nid, _, _) in enumerate(foreign_reps)
+            ],
+            *[
+                _mk_edge(f'e_rev_off_{i}', 'indicator_has_dimension_office', 'n_zz_rev_hub', nid, sk='metriccode', tk='office_code')
+                for i, (nid, _, _) in enumerate(foreign_offices)
+            ],
+            # Order_f edges (Q#434 & Q#373 & Q#442 trap)
+            _mk_edge('e_cn_ord', 'order_by_region', 'n_cn_region', 'n_order_ri', tbl='order_f', sk='region_code', tk='metriccode'),
+            _mk_edge('e_dgov_ord', 'order_by_ind', 'n_dig_gov', 'n_order_ri', tbl='order_f', sk='dind_code', tk='metriccode'),
+            _mk_edge('e_qtd_ord', 'order_by_measure', 'n_qtd_trap', 'n_order_ri', tbl='order_f', sk='measure_code', tk='metriccode'),
+            *[
+                _mk_edge(f'e_ord_pl_{i}', 'order_by_plist', 'n_order_ri', f'n_plist_{i}', tbl='order_f', sk='metriccode', tk='plist_code')
+                for i in range(12)
+            ],
+            # Opaque alias trap ('B类区域工作组') given higher degree than country
+            *[
+                _mk_edge(f'e_bg_pl_{i}', 'bg_rel', 'n_opaque_bgroup', f'n_plist_{i}', tbl='order_f')
+                for i in range(8)
+            ],
+            _mk_edge('e_bg_rev', 'bg_rev_rel', 'n_opaque_bgroup', 'n_zz_rev_hub'),
+            # Q#373 topology trap: 'ISP与传媒军团(L1)' connects ONLY to '订货', whereas 'ISP与互联网军团(L1)' connects to BOTH 'OTT(L2)' and '收入'!
+            _mk_edge('e_im1_ord', 'order_by_ind_lv', 'n_isp_media_1', 'n_order_ri', tbl='order_f'),
+            _mk_edge('e_im2_ord', 'order_by_cg', 'n_isp_media_2', 'n_order_ri', tbl='order_f'),
+            _mk_edge('e_inet_ott', 'cust_parent_of', 'n_isp_net_trap', 'n_ott_l2'),
+            _mk_edge('e_inet_rev', 'report_item_by_cg', 'n_isp_net_trap', 'n_zz_rev_hub'),
+            _mk_edge('e_ott_rev', 'report_item_by_cg', 'n_ott_l2', 'n_zz_rev_hub'),
+        ],
+    }
+
+    embedder = _Round2TrapEmbedder()
+    sync_graph_to_retrieval(graph, tmp_path, embedder=embedder)
+    retriever = SubgraphRetriever(tmp_path, embedder=embedder)
+
+    # 1) Q#123 & repeated-clause prompt from user: '中国区各代表处分销收入及中国区各代表处分销收入及增长'
+    for q_text in (
+        '列出中国区各代表处分销收入及增长情况',
+        '中国区各代表处分销收入及中国区各代表处分销收入及增长',
+    ):
+        r123 = RetrieveSubgraphRequest(mode='subgraph', query=q_text, top_p_seeds=4, max_depth=3).run(retriever, ['public'])
+        assert r123['subgraph']['connectivity'] == 'full'
+        assert r123['subgraph']['selected_anchors']['中国区'] == 'n_cn_region'
+        node_names = {n['display_name'] for n in r123['nodes']}
+        assert node_names == {'中国地区部', '分销', '收入'}
+        assert len(r123['edges']) == 2
+        # ZERO foreign/global sample pollution anywhere in nodes, narrative, markdown, or YAML!
+        dumped = json.dumps(
+            [r123['nodes'], r123['narrative'], r123['markdown_context'], r123['yaml_context']],
+            ensure_ascii=False,
+        )
+        for forbidden in ('西青区', '崇明区', '塞内加尔', '约旦', '科特迪瓦', '哥斯达黎加', '韩国', '项目合作销售', '代售'):
+            assert forbidden not in dumped, f'Unexpected global noise {forbidden!r} leaked in {q_text!r}'
+        exps = r123['subgraphs'][0]['hierarchy_expansions']
+        assert len(exps) == 1
+        assert exps[0]['target_kind'] == 'repoffice'
+        assert exps[0]['scoped_to_anchors'] is False
+        assert exps[0]['samples'] == []
+        assert '维度分组轴' in r123['narrative']
+
+    # 2) Q#373: Exact 'ISP与传媒军团(L1)' MUST NEVER be swapped for 'ISP与互联网军团(L1)' during Steiner tree selection!
+    r373 = RetrieveSubgraphRequest(
+        mode='subgraph', query='ISP与传媒军团(L1)下OTT(L2)收入', top_p_seeds=4, max_depth=3,
+    ).run(retriever, ['public'])
+    chosen_373 = r373['subgraph']['selected_anchors']['ISP与传媒军团(L1)']
+    assert chosen_373 in {'n_isp_media_1', 'n_isp_media_2'}
+    assert 'n_isp_net_trap' not in {n['id'] for n in r373['nodes']}
+    assert 'ISP与互联网军团' not in r373['narrative']
+
+    # Un-suffixed 'ISP与传媒军团下OTT收入' also protects 'ISP与传媒军团' as one compound slot instead of splitting 'ISP'!
+    r373_short = RetrieveSubgraphRequest(
+        mode='subgraph', query='ISP与传媒军团下OTT收入', top_p_seeds=4, max_depth=3,
+    ).run(retriever, ['public'])
+    slot_surfaces_373 = [s['surface'] for s in r373_short['slots']]
+    assert 'ISP与传媒军团' in slot_surfaces_373
+    assert 'ISP' not in slot_surfaces_373
+    assert 'n_isp_net_trap' not in {n['id'] for n in r373_short['nodes']}
+
+    # 3) Q#16: '亚太数通存储光收入' MUST NOT eat '数' into a single-char suffix leaving '通存储光'!
+    r16 = RetrieveSubgraphRequest(mode='subgraph', query='亚太数通存储光收入', top_p_seeds=4, max_depth=3).run(retriever, ['public'])
+    assert '通存储光' not in r16['subgraph']['unresolved_terms']
+    assert '通存储光' not in r16['subgraph']['dropped_phrases']
+    assert r16['subgraph']['selected_anchors']['亚太'] == 'n_apac_region'
+
+    # 4) Q#219: 'SSD 部件1-5月收入及销毛' keeps internal space in 'SSD 部件' and reaches report_item '收入' despite 4 indicator clones!
+    r219 = RetrieveSubgraphRequest(mode='subgraph', query='SSD 部件1-5月收入及销毛', top_p_seeds=4, max_depth=3).run(retriever, ['public'])
+    assert r219['subgraph']['connectivity'] == 'full'
+    r219_ids = {n['id'] for n in r219['nodes']}
+    assert {'n_ssd_part', 'n_zz_rev_hub', 'n_margin_ri'} <= r219_ids
+    assert 'n_equip_trap' not in r219_ids
+    assert all(s['surface'] != '部件' for s in r219['slots'])
+
+    # 5) Q#434: '当前' stripped as temporal modifier (NEVER hits '当前季度完成') and '中国区' hits '中国地区部'!
+    r434 = RetrieveSubgraphRequest(
+        mode='subgraph', query='当前中国区数字政府系统部订货情况', top_p_seeds=4, max_depth=3,
+    ).run(retriever, ['public'])
+    assert '当前' in r434['subgraph']['query_modifiers']
+    r434_ids = {n['id'] for n in r434['nodes']}
+    assert {'n_cn_region', 'n_dig_gov', 'n_order_ri'} == r434_ids
+    assert 'n_qtd_trap' not in r434_ids
+    assert 'n_xiqing' not in r434_ids
+
+    # 6) Q#442: '对比' stripped as framing modifier; corroborated alias '中国'->'中国地区部' beats opaque 'B类区域工作组' & 'country'; no 12-item prod_list bloat!
+    r442 = RetrieveSubgraphRequest(
+        mode='subgraph', query='2026年中国哪个代表处YTD收入对比同期增速最快', top_p_seeds=4, max_depth=3,
+    ).run(retriever, ['public'])
+    assert '对比' in r442['subgraph']['query_modifiers']
+    assert '对比' not in r442['subgraph']['unresolved_terms']
+    assert r442['subgraph']['selected_anchors']['中国'] == 'n_cn_region'
+    assert 'n_opaque_bgroup' not in {n['id'] for n in r442['nodes']}
+    assert len(r442['nodes']) <= 4
+
+    # 7) Q#88: '中国区' -> '中国地区部' (NOT '西青区'), and '一类里' strips locative '里' cleanly!
+    r88 = RetrieveSubgraphRequest(
+        mode='subgraph', query='中国区二类、一类里收入做的最好和最差代表处是谁', top_p_seeds=4, max_depth=3,
+    ).run(retriever, ['public'])
+    assert r88['subgraph']['selected_anchors']['中国区'] == 'n_cn_region'
+    assert 'n_xiqing' not in {n['id'] for n in r88['nodes']}
+    assert '一类里' not in r88['subgraph']['unresolved_terms']
+

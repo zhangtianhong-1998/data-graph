@@ -32,8 +32,21 @@ def tool_result(url, token, name, arguments):
 def test_http_result_sections_preserve_sample_coverage_and_do_not_query_again(tmp_path):
     table = TableSpec(source_id='s', name='items', columns=[
         ColumnSpec(name='code'), ColumnSpec(name='name')])
+    small_values = [(str(i), f'短条目{i}') for i in range(5)]
     values = [(str(i), f'条目{i}:' + '用于核对来源与上下文' * 80) for i in range(40)]
-    config = RunConfig(sources=[], model={'mode': 'in_environment'})
+    config = RunConfig(sources=[], model={'mode': 'in_environment', 'max_prompt_tokens': 32768})
+    with MemorySource([table], {table.qualified_name: small_values}) as small_adapter:
+        small_tools = ConstructionTools(config, tmp_path / 'work_small', adapters=[small_adapter])
+        try:
+            with serve_local_tools(small_tools) as (small_url, small_token):
+                inline_res = tool_result(small_url, small_token, 'inspect_source', {
+                    'table': 's.public.items', 'operation': 'execute_readonly_sql',
+                    'arguments': {'sql': 'SELECT code, name FROM public.items'}})
+                assert inline_res['status'] == 'ok'
+                assert 'result_presentation' not in inline_res
+                assert len(inline_res['data']['rows']) == 5
+        finally:
+            small_tools.close()
     with MemorySource([table], {table.qualified_name: values}) as adapter:
         tools = ConstructionTools(config, tmp_path/'work', adapters=[adapter])
         try:
@@ -122,7 +135,7 @@ def test_native_requests_use_result_reference_then_only_the_requested_section(tm
     model = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     thread = threading.Thread(target=model.serve_forever, daemon=True)
     thread.start()
-    config = RunConfig(sources=[], model={'mode': 'in_environment'})
+    config = RunConfig(sources=[], model={'mode': 'in_environment', 'max_prompt_tokens': 32768})
     try:
         with MemorySource([table], {table.qualified_name: values}) as adapter:
             tools = ConstructionTools(config, tmp_path/'work', adapters=[adapter])

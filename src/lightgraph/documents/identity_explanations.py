@@ -21,7 +21,7 @@ class IdentityExplanation(StrictModel):
 
 
 _LOCAL = re.compile(
-    r'(?:各自|独立|本地|分别|自管|自行|单独).{0,18}(?:编号|编码|标识|号码)|'
+    r'(?:各自|独立|本地|自管|自行|单独|分别.{0,8}(?:独立|自管|自行|编制|维护|分配|管理)).{0,18}(?:编号|编码|标识|号码)|'
     r'(?:编号|编码|标识|号码).{0,18}(?:各自|独立|本地|自管|自行|单独)|'
     r'仅在.{0,24}唯一|(?:不(?!同(?:系统|来源|表|数据源|数据表))|不能|不可|并非|无法).{0,12}(?:同一|相同|共享|合并|唯一)|'
     r'\b(?:independent|local|own)\s+(?:identifiers?|codes?|numbers?|numbering)\b|'
@@ -33,6 +33,36 @@ _SHARED = re.compile(
     r'\bglobally\s+unique\b|\bunique\s+across\b|'
     r'\b(?:same|matching)\s+(?:codes?|identifiers?)\b.{0,40}\b(?:same|one)\b', re.I)
 _VERSION = re.compile(r'版本|版次|\b(?:version|edition|revision)\b', re.I)
+_STATED_VERSION_RE = re.compile(
+    r'(?:版本|版次|\b(?:version|edition|revision)\b)\s*(?:号|为|是|:|：|=|\bis\b)?\s*'
+    r'[「『"“\'`]?([A-Za-z0-9][A-Za-z0-9_.\-]*(?:\s+\d+[A-Za-z0-9_.\-]*)?|'
+    r'第[一二三四五六七八九十\d]+(?:版|期)|[一二三四五六七八九十]+(?:版|期))[」』"”\'`]?',
+    re.I,
+)
+
+
+def _version_verified(quote: str, proposed_version: str | None) -> bool:
+    """Verify that proposed_version matches the complete version token(s) stated in quote."""
+    stated = {
+        ' '.join(m.group(1).strip().split()).casefold()
+        for m in _STATED_VERSION_RE.finditer(quote)
+        if m.group(1).strip()
+    }
+    has_version_keyword = bool(_VERSION.search(quote))
+    if not proposed_version:
+        return not has_version_keyword and not stated
+    norm_ver = ' '.join(proposed_version.strip().split())
+    if not norm_ver:
+        return False
+    # Never accept a partial prefix/substring of an alphanumeric/dotted/hyphenated identifier (e.g. 'v' for 'v1').
+    token_pattern = r'(?<![A-Za-z0-9_.\-])' + re.escape(norm_ver) + r'(?![A-Za-z0-9_.\-])'
+    if not re.search(token_pattern, quote):
+        return False
+    if len(stated) > 1:
+        return False
+    if len(stated) == 1:
+        return norm_ver.casefold() in stated
+    return True
 _SHARED_SYSTEM = re.compile(
     r'(?:跨表|跨来源|跨系统|各系统|所有系统|不同来源|不同系统|全集团|全企业|全公司).{0,24}'
     r'(?:共享|共用|统一|同一).{0,24}(?:编号体系|编码体系|标识体系|编号|编码|标识)|'
@@ -40,10 +70,17 @@ _SHARED_SYSTEM = re.compile(
     r'(?:跨表|跨来源|跨系统|各系统|所有系统|不同来源|不同系统|全集团|全企业|全公司)|'
     r'\b(?:all|across)\s+(?:source\s+)?systems\b.{0,40}\b(?:shared|common|same)\b.{0,24}'
     r'\b(?:identifier|numbering|code)\s+(?:system|namespace)\b', re.I)
-_QUALIFIED = re.compile(r'除.{0,30}外|但是|仅在|只在|限于|前提|条件|例外|可能|通常|'
-    r'尚未|尚不|未(?:确认|验证|核实|保证|确保|证明|统一|实现)|待(?:确认|验证|核实)|'
-    r'是否|不清楚|不确定|目标|要求|期望|预计|计划|应当|应该|需要|必须|'
-    r'应(?:在|为|保证|确保)|拟(?:在|将|统一|使用)|例如|比如|举例|假设|假如|如果|或许|'
+_QUALIFIED = re.compile(
+    r'除.{0,30}外|但是.{0,28}(?:仅|只|不|非|未|待|限|除|各自|独立|本地|例外|条件|前提)|仅在|只在|限于|'
+    r'前提条件|唯一.{0,12}(?:前提|条件)|(?:前提|条件).{0,12}(?:唯一|同一|相同)|在.{0,12}条件下.{0,12}(?:唯一|有效)|'
+    r'例外|可能|通常|尚未|尚不|未(?:确认|验证|核实|保证|确保|证明|统一|实现)|待(?:确认|验证|核实)|'
+    r'是否.{0,18}(?:唯一|同一|相同|共享|一致|通用|跨|统一)|不清楚|不确定|'
+    r'目标|要求(?!.{0,4}(?:遵循|采用|使用|执行|按照|符合))|期望|预计|计划|'
+    r'需要.{0,20}(?:区分|共同确定|联合唯一)|'
+    r'(?:应当|应该|需要|必须)(?!非空|必填|填写|录入|.{0,4}(?:遵循|采用|使用|执行|按照|符合))|'
+    r'应(?:在|为|保证|确保)|拟(?:在|将|统一|使用)|'
+    r'(?<![（(])(?:例如|比如|举例)|[（(][^）)\n]{0,30}(?:例如|比如|举例)[^）)\n]*(?:唯一|同一|相同)|'
+    r'假设|假如|如果|或许|'
     r'\b(?:except|unless|only\s+within|conditional|may|usually|unconfirmed|unverified|'
     r'unknown|pending|expected|planned|should|must|requirement|goal|example|hypothetical|if)\b', re.I)
 
@@ -106,8 +143,7 @@ def explanation_claims(entity, mapping, table, applicable, cited):
             reason = 'identity_material_conflict'
         elif not _asserts_domain(proposed.quote, entity.identity_domain) or _QUALIFIED.search(proposed.quote):
             reason = 'identity_explanation_requires_semantic_review'
-        elif ((proposed.version and proposed.version not in proposed.quote)
-              or (_VERSION.search(proposed.quote) and not proposed.version)):
+        elif not _version_verified(proposed.quote, proposed.version):
             reason = 'identity_explanation_version_unverified'
         if not reason:
             target_cols = set(mapping.key_columns)

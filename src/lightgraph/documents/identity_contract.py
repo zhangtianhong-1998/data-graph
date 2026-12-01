@@ -90,13 +90,15 @@ def _field_note(sentence, section, table, col, domain):
 
 
 _PROSE_RESTRICTION = re.compile(
-    r'(?:各自|独立|本地|分别|自管|自行|单独).{0,18}(?:编号|编码|标识|号码)|'
+    r'(?:各自|独立|本地|自管|自行|单独|分别.{0,8}(?:独立|自管|自行|编制|维护|分配|管理)).{0,18}(?:编号|编码|标识|号码)|'
     r'(?:编号|编码|标识|号码).{0,18}(?:各自|独立|本地|自管|自行|单独)|'
     r'仅在.{0,24}唯一|(?:不(?!同(?:系统|来源|表|数据源|数据表))|不能|不可|并非|无法|不得).{0,12}(?:同一|相同|共享|合并|唯一)|'
     r'(?:联合|组合|共同|配合).{0,16}(?:唯一|区分|确定|标识)|'
     r'需要.{0,20}(?:区分|共同确定|联合唯一)|'
-    r'除.{0,30}外|但是|只在|限于|前提|条件|例外|尚未|尚不|未(?:确认|验证|核实|保证|确保|证明|统一|实现)|'
-    r'待(?:确认|验证|核实)|是否|不清楚|不确定|'
+    r'除.{0,30}外|但是.{0,28}(?:仅|只|不|非|未|待|限|除|各自|独立|本地|例外|条件|前提)|只在|限于|'
+    r'前提条件|唯一.{0,12}(?:前提|条件)|(?:前提|条件).{0,12}(?:唯一|同一|相同)|在.{0,12}条件下.{0,12}(?:唯一|有效)|'
+    r'例外|尚未|尚不|未(?:确认|验证|核实|保证|确保|证明|统一|实现)|'
+    r'待(?:确认|验证|核实)|是否.{0,18}(?:唯一|同一|相同|共享|一致|通用|跨|统一)|不清楚|不确定|'
     r'\b(?:independent|local|own)\s+(?:identifiers?|codes?|numbers?|numbering)\b|'
     r'\b(?:not|never)\b.{0,32}\b(?:same|shared|share|unique)\b|'
     r'\b(?:needs?|requires?)\b.{0,40}\b(?:distinguish|uniquely\s+identify|identify|disambiguate)\b|'
@@ -251,8 +253,13 @@ def _strip_neutral_schema_rows(text, table):
                 if (fields.intersection(folded)
                         and not _PROSE_RESTRICTION.search(line)
                         and (types.intersection(folded)
-                             or any(re.fullmatch(r'(?:var)?char(?:\(\d+\))?|text|int(?:eger|4|8)?|bigint|smallint|numeric(?:\([\d,]+\))?|decimal(?:\([\d,]+\))?|float\d?|double|bool(?:ean)?|date|timestamp.*|string|number', v)
-                                    for v in folded)
+                             or any(re.fullmatch(
+                                 r'n?(?:var)?char2?(?:\(\d+\))?|text|clob|blob|uuid|jsonb?|'
+                                 r'(?:tiny|small|medium|big)?int(?:eger|2|4|8)?|'
+                                 r'numeric(?:\([\d,]+\))?|decimal(?:\([\d,]+\))?|number(?:\([\d,]+\))?|'
+                                 r'float\d?|double|bool(?:ean)?|date|datetime|timestamp.*|string',
+                                 v,
+                             ) for v in folded)
                              or len(cells) == 3)):
                     continue
         lines.append(line)

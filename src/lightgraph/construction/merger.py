@@ -269,6 +269,7 @@ def _merge_contributor_nodes_and_edges(
     contributor_ids = set()
     observed_rows = []
     observed_stage_ids = {}
+    raw_separations_by_index: list[list[tuple[dict[str, Any], dict[str, Any]]]] = []
     upstream_isolations = []
     ordered = sorted(contributors, key=lambda c: (c.get('kind', 'unit'), c['contributor_id']))
     source_namespaces, source_groups = namespace_groups(ordered)
@@ -280,12 +281,29 @@ def _merge_contributor_nodes_and_edges(
         contributor_ids.add((ckind, cid))
         if (item['graph'].get('conflict_isolation') or {}).get('coverage') == 'incomplete':
             upstream_isolations.append({'kind': ckind, 'contributor_id': cid})
+        verified_sep_pairs: set[tuple[str, str]] = set()
+        raw_seps = item['graph'].get('identity_separations') or ()
+        if ckind in {'base', 'merged'} and raw_seps:
+            from .identity_separations import capture_separations
+            prior_seps = {(tuple(r['members']), tuple(r['fingerprints'])) for r in raw_seps if len(r.get('members', ())) == 2}
+            verified_sep_pairs = {
+                tuple(sorted(r['members']))
+                for r in capture_separations(item['graph'], {p for p, _ in prior_seps})
+                if (tuple(r['members']), tuple(r['fingerprints'])) in prior_seps
+            }
         rewritten, cat = _rewrite_evidence_in_graph(
             item['graph'],
             kind=ckind,
             contributor_id=cid,
             evidence_records=item.get('evidence_records'),
         )
+        sep_node_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if verified_sep_pairs:
+            by_orig_id = {row['id']: row for row in rewritten.get('nodes', ())}
+            for left_id, right_id in sorted(verified_sep_pairs):
+                if left_id in by_orig_id and right_id in by_orig_id:
+                    sep_node_pairs.append((by_orig_id[left_id], by_orig_id[right_id]))
+        raw_separations_by_index.append(sep_node_pairs)
         if observe_node_lineage is not None:
             # These private row objects are subsequently re-keyed in place by
             # explicit fusion and definition splitting. Capture their input IDs now.
@@ -330,9 +348,14 @@ def _merge_contributor_nodes_and_edges(
         replay_status = 'ran'
         for indices in source_groups:
             counts = {}
+            pre_sep_sets = [
+                {tuple(sorted((a['id'], b['id']))) for a, b in raw_separations_by_index[i] if a['id'] != b['id']}
+                for i in indices
+            ]
             remaps, witnesses = align_observed_nodes(
                 [prepared_contributors[i] for i in indices], local_bases=local_bases, excluded_types=excluded_types,
-                emit_candidates=policy.emit_alignment_candidates, diagnostics=counts)
+                emit_candidates=policy.emit_alignment_candidates, diagnostics=counts,
+                separated_pairs=pre_sep_sets)
             source_replay_counts.update(counts)
             for i, remap in zip(indices, remaps, strict=True):
                 observed_ids[i] = remap
@@ -360,8 +383,20 @@ def _merge_contributor_nodes_and_edges(
         for indices in source_groups:
             scoped = [prepared_contributors[i] for i in indices]
             catalog = _local_catalog_targets(scoped, local_bases)
+            post_sep_sets = [
+                {
+                    tuple(sorted((
+                        variant_remaps[i].get(a['id'], a['id']),
+                        variant_remaps[i].get(b['id'], b['id']),
+                    )))
+                    for a, b in raw_separations_by_index[i]
+                    if variant_remaps[i].get(a['id'], a['id']) != variant_remaps[i].get(b['id'], b['id'])
+                }
+                for i in indices
+            ]
             dictionaries, counts = align_dictionary_nodes(
-                scoped, [observed_ids[i] for i in indices], local_bases=local_bases, excluded_types=excluded_types)
+                scoped, [observed_ids[i] for i in indices], local_bases=local_bases, excluded_types=excluded_types,
+                separated_pairs=post_sep_sets)
             dictionary_counts.update(counts)
             for i, dictionary, columns in zip(indices, dictionaries, catalog, strict=True):
                 dictionary_ids[i] = dictionary

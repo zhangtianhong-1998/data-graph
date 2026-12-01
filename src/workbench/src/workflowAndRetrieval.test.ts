@@ -1082,4 +1082,88 @@ describe('拖拽式工作流编排、可替换本地向量服务与手动延迟�
     expect(JSON.parse(requests.filter(r => r.url.includes('/retrieval/query')).at(-1)!.body!).include_data_bindings).toBe(false)
   })
 
+  it('工作流重命名防重复连线 ID、非法编号回退提示、中文继承别名清洗与空子图 none 标签显示', async () => {
+    vectorizedState = { ...vectorizedState, vectorized: true, status: 'vectorized' }
+    retrievalFixture = {
+      query: '不存在的实体词',
+      scopes: ['public'],
+      slots: [],
+      nodes: [],
+      edges: [],
+      bridge_nodes: [],
+      connected_components: [],
+      subgraphs: [],
+      subgraph: {
+        connectivity: 'none',
+        pruned: true,
+        query_modifiers: [],
+        requested_kinds: [],
+        connected_slots: [],
+        unconnected_slots: [],
+        selected_anchors: {},
+      },
+    }
+
+    await mountReady()
+    button('并行工作流').click()
+    await vi.waitFor(() => expect(root.querySelector('.wf-canvas')).not.toBeNull())
+
+    // 1) 添加第一个抽取节点 extract_1，先尝试非法名称 output -> 报错并恢复输入框值
+    button('＋ 抽取节点').click()
+    await nextTick()
+    const idInput = root.querySelector<HTMLInputElement>('#inspector-ext-id-0')!
+    expect(idInput.value).toBe('extract_1')
+
+    idInput.value = 'output'
+    idInput.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    expect(idInput.value).toBe('extract_1')
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('output')
+
+    // 2) 重命名 extract_1 -> extract_2 后再新增节点（自动分配 extract_1），验证所有 edge_id 严格唯一
+    idInput.value = 'extract_2'
+    idInput.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    button('＋ 抽取节点').click()
+    await nextTick()
+
+    // 3) 选中 Output 面板，输入纯中文继承别名“财务基准图谱”，验证自动回退为合法字母数字 inherit_id
+    const outCard = root.querySelector<HTMLElement>('.wf-node-output')!
+    outCard.click()
+    await nextTick()
+
+    const projSelect = root.querySelector<HTMLSelectElement>('#inherit-project')!
+    projSelect.value = 'base_proj'
+    projSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    const aliasInput = root.querySelector<HTMLInputElement>('#inherit-id')!
+    aliasInput.value = '财务基准图谱'
+    aliasInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    button('＋ 添加基准图谱').click()
+    await nextTick()
+
+    button('保存工作流配置').click()
+    await vi.waitFor(() => expect(requests.some(r => r.method === 'PUT' && r.url.endsWith('/config'))).toBe(true))
+    const edgeIds = (config.workflow?.edges || []).map(e => e.edge_id)
+    expect(new Set(edgeIds).size).toBe(edgeIds.length)
+    expect(config.inherited_graphs?.[0]?.inherit_id).toMatch(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
+
+    // 4) 切换到子图召回验证 connectivity='none' 显示“未命中锚点”而非原始英文 none
+    button('运行与结果').click()
+    await nextTick()
+    button('子图召回').click()
+    await vi.waitFor(() => expect(root.querySelector('#retrieval-query')).not.toBeNull())
+    button('语义子图').click()
+    await nextTick()
+    const query = root.querySelector<HTMLTextAreaElement>('#retrieval-query')!
+    query.value = '不存在的实体词'
+    query.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    button('检索').click()
+    await vi.waitFor(() => expect(root.querySelector('.retrieval-summary-panel')).not.toBeNull())
+    expect(root.querySelector('.retrieval-summary-panel')?.textContent).toContain('未命中锚点')
+    expect(root.querySelector('.retrieval-summary-panel')?.textContent).not.toContain('none')
+  })
+
 })

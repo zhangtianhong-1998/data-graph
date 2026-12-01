@@ -131,7 +131,7 @@ interface RetrievalQueryResponse {
     rank: number
     label: string
     difference_note?: string
-    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty'
+    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty' | 'none'
     narrative: string
     selected_anchors: Record<string, string>
     connected_slots: string[]
@@ -196,7 +196,7 @@ interface RetrievalQueryResponse {
     }>
   }>
   subgraph?: {
-    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty'
+    connectivity: 'full' | 'partial' | 'single_anchor' | 'disconnected' | 'empty' | 'none'
     pruned: boolean
     query_modifiers: string[]
     unresolved_terms?: string[]
@@ -339,6 +339,7 @@ const connectivityLabels: Record<string, { text: string; tone: string }> = {
   single_anchor: { text: '单锚点子图', tone: 'blue' },
   disconnected: { text: '未连通（独立锚点）', tone: 'amber' },
   empty: { text: '未命中锚点', tone: '' },
+  none: { text: '未命中锚点', tone: '' },
 }
 const roleLabels: Record<string, { text: string; tone: string }> = {
   anchor: { text: '锚点', tone: 'blue' },
@@ -725,7 +726,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
             <span><i class="legend-dot neighbor"></i>示例</span>
           </div>
         </div>
-        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" compact/>
+        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" :business-context="businessContext" compact/>
       </section>
 
       <section v-if="activeSubgraph.data_bindings?.length" class="panel retrieval-summary-panel related-tables-section" aria-label="关联物理表与列映射">
@@ -995,7 +996,7 @@ async function runQuery(withSQL = false, candidateId?: string) {
             <span><i class="legend-dot neighbor"></i>扩展节点</span>
           </div>
         </div>
-        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" compact/>
+        <GraphCanvas :graph="activeSubgraphVisualGraph" layer="business" :project-id="projectId" :business-context="businessContext" compact/>
       </section>
 
       <div v-if="showMainGraph" class="two-fields retrieval-detail-grid">

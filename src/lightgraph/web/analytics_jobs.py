@@ -40,16 +40,16 @@ class AnalyticsJobs:
         view = self._view(pid, config, version, selection)
         if not view:
             return {'status': 'no_graph', 'version_id': None}
-        entry, _, path = view
+        entry, effective, path = view
         job_path = self._job_path(pid, path.stem)
         try:
             job = json.loads(job_path.read_text(encoding='utf-8'))
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError, OSError):
             job = None
-        if job:
+        if isinstance(job, dict) and job:
             return {**job, 'previous_result_available': path.is_file()}
         from lightgraph.construction.analytics_store import read_analysis
-        result = read_analysis(entry.root, config, entry.row['version_id'], selection)
+        result = read_analysis(entry.root, effective, entry.row['version_id'], selection)
         if result is None:
             return {'version_id': entry.row['version_id'], 'status': 'not_built'}
         for key in ('nodes', 'communities'):
@@ -148,7 +148,7 @@ class AnalyticsJobs:
                     logging.getLogger(__name__).warning('Could not settle interrupted graph analytics for %s', pid)
 
     def active(self, pid):
-        directory = self.workspace.project_path(pid) / 'analytics-jobs'
+        directory = io_path(self.workspace.project_path(pid) / 'analytics-jobs')
         with self._lock:
             return any(path.parent == directory for path in self._pending)
 

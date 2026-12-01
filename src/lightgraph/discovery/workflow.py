@@ -1,7 +1,7 @@
-"""Agent discovery produces rules; complete rule execution alone may publish them.
+"""Legacy rule-discovery workflow; complete rule execution alone may publish rules.
 
-Only schema references, roles, counts and fixed issue codes escape this module.
-The Agent and query tools own ephemeral observations and never persist transcripts.
+Only schema references, roles, counts and fixed issue codes escape this legacy module,
+which keeps probe observations ephemeral (unlike the session-persisting construction Harness).
 """
 from __future__ import annotations
 

@@ -211,7 +211,7 @@ def _node_evidence(node, definition, *, dictionary=None, reciprocal_names=False,
     return tuple(sorted(observations)), canonical(values), tuple(sorted(applicability))
 
 
-def _align_name_pairs(groups, prepared, overrides):
+def _align_name_pairs(groups, prepared, overrides, separated_pairs=None):
     """Adopt an existing ID only when its entire replay group witnesses the same pair."""
     confirmed = []
     if not groups:
@@ -222,6 +222,8 @@ def _align_name_pairs(groups, prepared, overrides):
             previous_sizes.update(n['id'] for n in graph.get('nodes', []) if overrides[index].get(n['id']) != n['id'])
     for key, entries in groups.items():
         if len(entries) < 2 or len({index for index, _, _ in entries}) != len(entries):
+            continue
+        if _violates_separations([(i, n['id']) for i, n, _ in entries], separated_pairs, overrides):
             continue
         primary_columns = {s['provenance']['label_column'] for _, n, _ in entries for s in n['supports']}
         if len(primary_columns) != 2 or contradictory_qualifiers(n for _, n, _ in entries):
@@ -332,12 +334,40 @@ def _unique_row_projection(node, definition, address):
     return (node['type'], canonical(definition_contract(definition)), address, keys, observations.pop()), cells
 
 
-def _align_unique_rows(groups, same_codes, observed_ids, overrides):
+def _violates_separations(member_pairs, separated_pairs, observed_ids=None) -> bool:
+    """Return True if collapsing member_pairs [(contrib_idx, node_id), ...] violates any active cannot-link."""
+    if not separated_pairs:
+        return False
+    by_contrib: dict[int, set[str]] = defaultdict(set)
+    targets_present: set[str] = set()
+    for idx, nid in member_pairs:
+        by_contrib[idx].add(nid)
+        if observed_ids and nid in observed_ids[idx]:
+            targets_present.add(observed_ids[idx][nid])
+    if observed_ids and targets_present:
+        for idx, remap in enumerate(observed_ids):
+            for nid, tgt in remap.items():
+                if tgt in targets_present:
+                    by_contrib[idx].add(nid)
+    for idx, nids in by_contrib.items():
+        if idx >= len(separated_pairs) or len(nids) < 2 or not separated_pairs[idx]:
+            continue
+        sorted_ids = sorted(nids)
+        for a_i, left in enumerate(sorted_ids):
+            for right in sorted_ids[a_i + 1:]:
+                if (left, right) in separated_pairs[idx]:
+                    return True
+    return False
+
+
+def _align_unique_rows(groups, same_codes, observed_ids, overrides, separated_pairs=None):
     collapsed = 0
     for key, entries in groups.items():
         kind, _, address, identity, _ = key
         if (len(entries) < 2 or any(same_codes[i, kind, address, identity] != 1 for i, _, _ in entries)
                 or any(n['id'] in observed_ids[i] or n['id'] in overrides[i] for i, n, _ in entries)):
+            continue
+        if _violates_separations([(i, n['id']) for i, n, _ in entries], separated_pairs, observed_ids):
             continue
         cells = defaultdict(set)
         for _, _, observed in entries:
@@ -356,7 +386,7 @@ def _align_unique_rows(groups, same_codes, observed_ids, overrides):
     return collapsed
 
 
-def align_dictionary_nodes(prepared, observed_ids, *, local_bases, excluded_types):
+def align_dictionary_nodes(prepared, observed_ids, *, local_bases, excluded_types, separated_pairs=None):
     """Join complete FK projections only with an actual row of the referenced unique key.
 
     Called after definition variants are resolved. Typed values, role, predicate,
@@ -413,6 +443,9 @@ def align_dictionary_nodes(prepared, observed_ids, *, local_bases, excluded_type
                   for i, n, _, _ in entries}
         if len(roles) != 1 or len(owners) != len(entries) or contradictory_qualifiers(n for _, n, _, _ in entries):
             continue
+        if _violates_separations([(i, n['id']) for i, n, _, _ in entries], separated_pairs, observed_ids):
+            counts['dictionary_groups_blocked_by_separation'] = counts.get('dictionary_groups_blocked_by_separation', 0) + 1
+            continue
         # Shared frozen inputs may already contain the same endpoint in a diamond DAG.
         before = set()
         for index, node, _, _ in entries:
@@ -434,7 +467,7 @@ def align_dictionary_nodes(prepared, observed_ids, *, local_bases, excluded_type
                 support.setdefault('identity_basis', 'observed_dictionary_key_v1')
                 if 'identity_origins' not in support:
                     support['identity_origins'] = [{k: deepcopy(node[k]) for k in ('id', 'type', 'identity', 'identity_types')}]
-    unique_collapses = _align_unique_rows(unique_rows, same_codes, observed_ids, overrides)
+    unique_collapses = _align_unique_rows(unique_rows, same_codes, observed_ids, overrides, separated_pairs=separated_pairs)
     if unique_collapses:
         counts['direct_unique_row_collapsed_nodes'] = unique_collapses
         counts['observed_dictionary_collapsed_nodes'] += unique_collapses
@@ -488,7 +521,7 @@ def _overlapping_types(by_contract):
                 yield contract, component
 
 
-def align_observed_nodes(prepared, *, local_bases, excluded_types, emit_candidates, diagnostics=None):
+def align_observed_nodes(prepared, *, local_bases, excluded_types, emit_candidates, diagnostics=None, separated_pairs=None):
     """Reconcile typed observations on private input copies; return per-input ID overrides.
 
     Logical key names may differ positionally. A type alias additionally needs
@@ -570,7 +603,7 @@ def align_observed_nodes(prepared, *, local_bases, excluded_types, emit_candidat
     for contract, members in _overlapping_types(groups):
         component_inputs = {entry.index for entry in members}
         for peers in _compatible_roles(members):
-            _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs)
+            _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs, separated_pairs=separated_pairs)
     # A complete binding by logical key name can witness a permutation. Only
     # previously unmatched projections may adopt this fallback contract.
     for contract, members in _overlapping_types(composite_groups):
@@ -578,10 +611,10 @@ def align_observed_nodes(prepared, *, local_bases, excluded_types, emit_candidat
         for peers in _compatible_roles(members):
             if (len({tuple(entry.definition['key_names']) for entry in peers}) > 1
                     and all(not any(n['id'] in overrides[entry.index] for n, _ in entry.entries) for entry in peers)):
-                _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs)
+                _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs, separated_pairs=separated_pairs)
     review = [group for group in witnesses.values() if len({index for index, _ in group}) > 1]
     review.extend(group for group in catalog_members.values() if len({index for index, _ in group}) > 1)
-    confirmed_pairs = _align_name_pairs(name_pairs, prepared, overrides)
+    confirmed_pairs = _align_name_pairs(name_pairs, prepared, overrides, separated_pairs=separated_pairs)
     if emit_candidates:
         review.extend(confirmed_pairs)
     if diagnostics is not None:
@@ -611,7 +644,7 @@ def _compatible_roles(members):
     return partitions.values()
 
 
-def _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs):
+def _align_roles(peers, contract, prepared, type_owners, overrides, component_inputs, *, separated_pairs=None):
     if len(peers) < 2 or len({entry.index for entry in peers}) != len(peers):
         return
     if not peers[0].named_composite:
@@ -661,7 +694,8 @@ def _align_roles(peers, contract, prepared, type_owners, overrides, component_in
                 observations[witnessed, values, contexts].append((entry.index, node))
     matches = [(key, batch) for key, batch in observations.items()
                if len(batch) > 1 and len({index for index, _ in batch}) == len(batch)
-               and not contradictory_qualifiers(node for _, node in batch)]
+               and not contradictory_qualifiers(node for _, node in batch)
+               and not _violates_separations([(i, n['id']) for i, n in batch], separated_pairs, overrides)]
     if not matches:
         return
     for key, batch in matches:

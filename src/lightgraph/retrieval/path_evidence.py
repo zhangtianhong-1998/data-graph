@@ -98,8 +98,18 @@ def grounds_slot(node, observation, slot):
         terms = candidate.get('matched_terms') or []
     if match == 'assumption':
         terms = [candidate.get('display_name')]
+    fallback_name = (
+        node.get('display_name')
+        if (
+            not observation.get('label')
+            and not observation.get('identity_reviewed')
+            and not observation.get('identity_decision_refs')
+        )
+        else None
+    )
     names = {normalize_term(v) for v in (
         observation.get('label'), observation.get('english_name'), *(observation.get('aliases') or ()),
+        fallback_name,
         *_witness_codes(node, observation)) if v is not None}
     names.discard('')
     return any(normalize_term(term) in names for term in terms)

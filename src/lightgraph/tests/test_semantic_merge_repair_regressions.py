@@ -3148,6 +3148,182 @@ def test_mixed_source_overlap_card_splits_per_source_and_verifies_single_key_sch
     assert num_rep['verified_groups'] == 0, num_rep
 
 
+def test_p0_0_fusion_scope_sync_context_acyclic_relation_prose_and_acronym_merge():
+    """Regression suite for P0-0 construction, fusion, document regex, compiler, and DAG validator fixes."""
+    import pytest
+    from lightgraph.construction.fusion import prepare_graph, retain_definition_variants
+    from lightgraph.construction.models import EntityDefinition, EntityMapping as SourceEntityMapping
+    from lightgraph.construction.relation_fusion import coalesce_verified_relations
+    from lightgraph.contracts import ColumnSpec, TableSpec
+    from lightgraph.documents.identity_contract import parse_markdown_reference_table_bindings
+    from lightgraph.documents.identity_explanations import IdentityExplanation, explanation_claims
+    from lightgraph.query.compiler import QueryCompiler
+    from lightgraph.runtime.config import EntityFusionRule, FusionPolicyConfig, WorkflowConfig
 
+    # 1) prepare_graph synchronizes identity_scope so unknown + global branches of an explicit EntityFusionRule
+    #    do NOT split back into __def_ variants during retain_definition_variants!
+    f_policy = FusionPolicyConfig(entity_rules=[
+        EntityFusionRule(entity_type='OrgA', canonical_type='UnifiedOrg', identity_domain='corp.org', key_mapping={'org_code': 'code'}),
+        EntityFusionRule(entity_type='OrgB', canonical_type='UnifiedOrg', identity_domain='corp.org', key_mapping={'org_code': 'code'}),
+    ])
+    g_unknown = {
+        'definitions': {'entities': [{'type': 'OrgA', 'key_names': ['code'], 'identity_scope': 'unknown'}], 'relations': []},
+        'nodes': [{'id': 'a1', 'type': 'OrgA', 'identity': {'code': 'C1'}, 'identity_types': {'code': 'text'}, 'supports': []}],
+        'edges': [],
+    }
+    g_global = {
+        'definitions': {'entities': [{'type': 'OrgB', 'key_names': ['code'], 'identity_scope': 'global', 'identity_domain': 'corp.org'}], 'relations': []},
+        'nodes': [{'id': 'b1', 'type': 'OrgB', 'identity': {'code': 'C1'}, 'identity_types': {'code': 'text'}, 'supports': []}],
+        'edges': [],
+    }
+    p1 = prepare_graph(g_unknown, f_policy)
+    p2 = prepare_graph(g_global, f_policy)
+    retain_definition_variants([p1, p2])
+    assert p1['definitions']['entities'][0]['type'] == 'UnifiedOrg'
+    assert p2['definitions']['entities'][0]['type'] == 'UnifiedOrg'
 
+    # 2) fuse_parallel_relations preserves business_context on simulated edges in detect_context_cycles
+    #    so year=2023 (A->B) and year=2024 (B->A) fuse cleanly instead of false cycle rejection!
+    rel_graph = {
+        'definitions': {
+            'entities': [{'type': 'Dept', 'key_names': ['code']}],
+            'relations': [
+                {'type': 'l1_parent', 'source_type': 'Dept', 'target_type': 'Dept', 'hierarchy_orientation': 'parent_to_child', 'acyclic': True},
+                {'type': 'l2_parent', 'source_type': 'Dept', 'target_type': 'Dept', 'hierarchy_orientation': 'parent_to_child', 'acyclic': True},
+            ],
+        },
+        'nodes': [
+            {'id': 'd_a', 'type': 'Dept', 'identity': {'code': 'A'}, 'supports': []},
+            {'id': 'd_b', 'type': 'Dept', 'identity': {'code': 'B'}, 'supports': []},
+        ],
+        'edges': [
+            # Shared pair in 2023 links l1_parent and l2_parent into one component
+            {
+                'id': 'e_23_1', 'type': 'l1_parent', 'source': 'd_a', 'target': 'd_b',
+                'business_context': {'status': 'scoped', 'dimensions': {'year': '2023'}},
+                'supports': [{'scope_ref': 'public', 'business_context': {'status': 'scoped', 'dimensions': {'year': '2023'}},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_hist'},
+                                             'source_key_columns': ['p'], 'target_key_columns': ['c']}}],
+            },
+            {
+                'id': 'e_23_2', 'type': 'l2_parent', 'source': 'd_a', 'target': 'd_b',
+                'business_context': {'status': 'scoped', 'dimensions': {'year': '2023'}},
+                'supports': [{'scope_ref': 'public', 'business_context': {'status': 'scoped', 'dimensions': {'year': '2023'}},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_hist'},
+                                             'source_key_columns': ['p'], 'target_key_columns': ['c']}}],
+            },
+            # Reorganized opposite direction in 2024 (different context, acyclic within each year!)
+            {
+                'id': 'e_24_1', 'type': 'l2_parent', 'source': 'd_b', 'target': 'd_a',
+                'business_context': {'status': 'scoped', 'dimensions': {'year': '2024'}},
+                'supports': [{'scope_ref': 'public', 'business_context': {'status': 'scoped', 'dimensions': {'year': '2024'}},
+                              'provenance': {'source': {'source_id': 'db', 'schema': 'dm', 'table': 'org_hist'},
+                                             'source_key_columns': ['p'], 'target_key_columns': ['c']}}],
+            },
+        ],
+    }
+    rel_diag = coalesce_verified_relations(rel_graph, mode='coalesce_verified_hierarchy')
+    assert rel_diag['fused_hierarchy_groups'] == 1
+    assert len({e['type'] for e in rel_graph['edges']}) == 1
 
+    # 3) Markdown reference table & IdentityExplanation tolerate everyday Chinese technical prose & Oracle/PG types.
+    tbl_spec = TableSpec(
+        source_id='db', schema='dm', name='prod_sales',
+        columns=[ColumnSpec(name='prod_code', data_type='varchar2(64)'), ColumnSpec(name='is_valid', data_type='number(1)')],
+    )
+    md_doc = (
+        '本表与预算表分别记录产品编码与销量，常作为报表查询过滤条件，但是金额单位为万元。\n'
+        '| 字段名 | 数据类型 | 说明 |\n'
+        '| --- | --- | --- |\n'
+        '| prod_code | VARCHAR2(64) | 产品编码 |\n'
+        '| is_valid | NUMBER(1) | 记录该行数据是否有效 |\n\n'
+        '| 字段名 | 引用字段来源 | 引用字段 |\n'
+        '| --- | --- | --- |\n'
+        '| prod_code | 集团产品主数据 | 产品标准编码 |\n'
+    )
+    md_bindings = parse_markdown_reference_table_bindings(md_doc, tbl_spec, ['prod_code', 'is_valid'])
+    assert len(md_bindings) == 1 and md_bindings[0]['key_columns'] == ['prod_code']
+
+    quote_txt = '字段 prod_code 对应产品标准编码（例如：PRD-001），各系统必须遵循集团产品标识体系，全集团共享同一编码体系且跨系统全局唯一。'
+    section_obj = {
+        'doc_id': 'd1', 'revision': 'r1', 'section_id': 'sec1', 'text': quote_txt + '\n该字段必须非空，作为查询过滤条件。',
+        'scope': {'tables': ['db.dm.prod_sales'], 'columns': ['prod_code']},
+    }
+    ent_def = EntityDefinition(
+        type='Product', key_names=['prod_code'], identity_scope='global',
+        identity_domain='集团产品标识体系', identity_evidence_refs=['ref1'],
+        identity_explanations=[IdentityExplanation(
+            evidence_ref='ref1', quote=quote_txt, source_id='db', schema='dm',
+            table='prod_sales', key_columns=['prod_code'], key_roles=['产品标准编码'],
+        )],
+        mappings=[SourceEntityMapping(source_id='db', schema='dm', table='prod_sales', key_columns=['prod_code'])],
+    )
+    claims, issues = explanation_claims(ent_def, ent_def.mappings[0], tbl_spec, [{'ref1': section_obj}], {'ref1'})
+    assert len(claims) == 1 and not issues
+
+    # 4) Acronym rows (code='SSD', label='SSD') verify cleanly when another row on the same binding proves label_column is distinct!
+    def _acronym_branch(owner, prop_name):
+        addr = {'source_id': 'db', 'schema': 'dm', 'table': 'products'}
+        return {
+            'contributor_id': owner, 'kind': 'unit', 'source_namespace': 'ws1',
+            'graph': {
+                'access_fingerprint': 'fp1', 'status': 'published', 'support_visibility_version': 1,
+                'definitions': {
+                    'entities': [{'type': f'{owner}_Prod', 'key_names': ['prod_code'], 'identity_scope': 'global', 'identity_domain': 'cat'}],
+                    'relations': [{'type': 'parent_prod', 'source_type': f'{owner}_Prod', 'target_type': f'{owner}_Prod'}],
+                },
+                'nodes': [
+                    {'id': f'{owner}_1', 'type': f'{owner}_Prod', 'identity': {'prod_code': 'P_FLASH'}, 'identity_types': {'prod_code': 'text'},
+                     'identity_domain': 'cat', 'label': '全闪存阵列', 'properties': {prop_name: ['1']},
+                     'supports': [{'scope_ref': 'public', 'contributor_id': owner, 'label': '全闪存阵列', 'properties': {prop_name: ['1']},
+                                   'business_context': {'status': 'global', 'dimensions': {}},
+                                   'provenance': {'source': addr, 'key_columns': ['prod_code'], 'label_column': 'prod_name',
+                                                  'property_columns': {prop_name: f'{prop_name}_c'}}}]},
+                    {'id': f'{owner}_2', 'type': f'{owner}_Prod', 'identity': {'prod_code': 'SSD'}, 'identity_types': {'prod_code': 'text'},
+                     'identity_domain': 'cat', 'label': 'SSD', 'properties': {prop_name: ['2']},
+                     'supports': [{'scope_ref': 'public', 'contributor_id': owner, 'label': 'SSD', 'properties': {prop_name: ['2']},
+                                   'business_context': {'status': 'global', 'dimensions': {}},
+                                   'provenance': {'source': addr, 'key_columns': ['prod_code'], 'label_column': 'prod_name',
+                                                  'property_columns': {prop_name: f'{prop_name}_c'}}}]},
+                ],
+                'edges': [
+                    {'id': f'{owner}_e', 'type': 'parent_prod', 'source': f'{owner}_2', 'target': f'{owner}_1',
+                     'supports': [{'scope_ref': 'public', 'contributor_id': owner,
+                                   'business_context': {'status': 'global', 'dimensions': {}},
+                                   'provenance': {'source': addr, 'source_key_columns': ['prod_code'], 'target_key_columns': ['parent_code']}}]},
+                ],
+            },
+        }
+
+    ac_inputs = [_acronym_branch('u1', 'weight'), _acronym_branch('u2', 'warranty')]
+    ac_analysis = analyze_overlap_patterns(ac_inputs)
+    ac_card, = [p for p in ac_analysis.patterns if p['kind'] == 'entity' and p['basis'] == 'same_physical_key']
+    ac_align = [
+        {'member_index': i, 'source_index': m['source_indexes'][0],
+         'role_index': next(j for j, r in enumerate(m['roles']) if r['end'] == 'source')}
+        for i, m in enumerate(ac_card['members'])
+    ]
+    ac_pol, (ac_rep,) = verify_projection_proposals(
+        MergePolicyConfig(), ac_inputs, [ac_card],
+        [{'action': 'propose', 'pattern_id': ac_card['pattern_id'], 'alignment': ac_align}],
+    )
+    assert ac_rep['verified_groups'] == 1, ac_rep
+    ac_merged = merge_construction_graphs(ac_inputs, merge_policy=ac_pol)
+    ssd_nodes = [n for n in ac_merged['nodes'] if n['identity'].get('prod_code') == 'SSD']
+    assert len(ssd_nodes) == 1 and len(ssd_nodes[0]['supports']) == 2
+
+    # 5) QueryCompiler.check_reference avoids uppercase _LG_BINDINGS collision, and WorkflowConfig rejects duplicate edge_id!
+    src_t = TableSpec(source_id='db', schema='public', name='src', columns=[ColumnSpec(name='fk', data_type='text')])
+    dst_t = TableSpec(source_id='db', schema='public', name='dst', columns=[ColumnSpec(name='pk', data_type='text'), ColumnSpec(name='_LG_BINDINGS', data_type='int')])
+    compiled_q = QueryCompiler([src_t, dst_t], dialect='postgres').check_reference(src_t, ['fk'], dst_t, ['_LG_BINDINGS'])
+    assert '__lg_bindings' in compiled_q.sql
+
+    with pytest.raises(ValueError, match='duplicate_workflow_edge_id'):
+        WorkflowConfig(
+            enabled=True,
+            units=[{'unit_id': 'u1'}, {'unit_id': 'u2'}],
+            edges=[
+                {'edge_id': 'e_dup', 'source': 'u1', 'target': 'output'},
+                {'edge_id': 'e_dup', 'source': 'u2', 'target': 'output'},
+            ],
+        )

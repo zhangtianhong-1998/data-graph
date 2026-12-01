@@ -300,37 +300,45 @@ class SQLiteGraphIndex:
                 f'SELECT DISTINCT n.kind FROM kg_nodes n JOIN kg_node_scope_views v ON v.node_id=n.node_id '
                 f'WHERE v.scope_ref IN ({marks}) ORDER BY n.kind', [json.dumps(tokens)])]
 
-    def entity_type_descriptions(self, scopes):
+    def entity_type_descriptions(self, scopes, *, permission_scopes=None):
         """Return authorized entity type descriptions from kg_type_definitions."""
         tokens = sorted(set(scopes))
-        if not tokens or not self.has_type_definitions:
+        perm_tokens = sorted(set(permission_scopes if permission_scopes is not None else scopes))
+        if not tokens or not perm_tokens or not self.has_type_definitions:
             return []
         allowed = json.dumps(tokens)
+        perm_allowed = json.dumps(perm_tokens)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """SELECT kind, description FROM kg_type_definitions d
                    WHERE category = 'entities'
                      AND NOT EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
                                      WHERE g.value NOT IN (SELECT value FROM json_each(?)))
+                     AND EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
+                                 WHERE g.value IN (SELECT value FROM json_each(?)))
                    ORDER BY kind""",
-                (allowed,),
+                (perm_allowed, allowed),
             )
             return [{'type': row['kind'], 'description': row['description']} for row in rows]
 
-    def relation_type_descriptions(self, scopes):
+    def relation_type_descriptions(self, scopes, *, permission_scopes=None):
         """Return authorized relation type descriptions from kg_type_definitions."""
         tokens = sorted(set(scopes))
-        if not tokens or not self.has_type_definitions:
+        perm_tokens = sorted(set(permission_scopes if permission_scopes is not None else scopes))
+        if not tokens or not perm_tokens or not self.has_type_definitions:
             return []
         allowed = json.dumps(tokens)
+        perm_allowed = json.dumps(perm_tokens)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """SELECT kind, description FROM kg_type_definitions d
                    WHERE category = 'relations'
                      AND NOT EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
                                      WHERE g.value NOT IN (SELECT value FROM json_each(?)))
+                     AND EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
+                                 WHERE g.value IN (SELECT value FROM json_each(?)))
                    ORDER BY kind""",
-                (allowed,),
+                (perm_allowed, allowed),
             )
             return [{'type': row['kind'], 'description': row['description']} for row in rows]
 
@@ -1076,7 +1084,7 @@ class SQLiteGraphIndex:
         id_ph = 'SELECT value FROM json_each(?)'
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f'SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json '
+                f'SELECT e.edge_id, e.src_id, e.dst_id, e.rel_type, e.weight, e.source_tables_json, e.scope_ref '
                 f'FROM kg_edges e '
                 f'WHERE e.src_id IN ({id_ph}) AND e.dst_id IN ({id_ph}) AND e.src_id != e.dst_id '
                 f'  AND e.scope_ref IN ({sc_ph}) '
@@ -1089,8 +1097,10 @@ class SQLiteGraphIndex:
             for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
                 first = next(versions)
                 tables = set(json.loads(first['source_tables_json']))
+                edge_cohorts = {first['scope_ref']}
                 for rec in versions:
                     tables.update(json.loads(rec['source_tables_json']))
+                    edge_cohorts.add(rec['scope_ref'])
                 edges.append({
                     'id': eid,
                     'source': first['src_id'],
@@ -1098,6 +1108,7 @@ class SQLiteGraphIndex:
                     'relation': first['rel_type'],
                     'weight': float(first['weight']),
                     'source_tables': sorted(tables),
+                    'cohorts': sorted(edge_cohorts),
                 })
                 if len(edges) >= max_edges:
                     break
@@ -1143,8 +1154,10 @@ class SQLiteGraphIndex:
             for eid, versions in groupby(rows, key=lambda r: r['edge_id']):
                 first = next(versions)
                 tables = set(json.loads(first['source_tables_json']))
+                edge_cohorts = {first['scope_ref']}
                 for rec in versions:
                     tables.update(json.loads(rec['source_tables_json']))
+                    edge_cohorts.add(rec['scope_ref'])
                 summary = {
                     'id': eid,
                     'source': first['src_id'],
@@ -1152,6 +1165,7 @@ class SQLiteGraphIndex:
                     'relation': first['rel_type'],
                     'weight': float(first['weight']),
                     'source_tables': sorted(tables),
+                    'cohorts': sorted(edge_cohorts),
                 }
                 for endpoint, neighbor in ((first['src_id'], first['dst_id']), (first['dst_id'], first['src_id'])):
                     if endpoint in id_set and eid not in seen_per_node[endpoint] and len(by_node[endpoint]) < max_per_node:
@@ -1167,7 +1181,7 @@ class SQLiteGraphIndex:
         scopes: Sequence[str] | set[str],
         sample_limit: int = 6,
     ) -> list[dict[str, Any]]:
-        """Grouped 1-hop drill-down summary from anchor nodes to target entity kinds (returns exact counts + samples)."""
+        """Grouped 1-hop drill-down summary from anchor nodes to target entity kinds (respecting hierarchy orientation)."""
         ids = sorted({str(nid) for nid in anchor_ids})
         kind_list = sorted({str(k) for k in target_kinds})
         scope_list = sorted({str(s) for s in scopes})
@@ -1179,22 +1193,33 @@ class SQLiteGraphIndex:
         sc_ph = 'SELECT value FROM json_each(?)'
         id_ph = 'SELECT value FROM json_each(?)'
         k_ph = 'SELECT value FROM json_each(?)'
-        # Group by (from_anchor_id, target_kind, rel_type) -> distinct target node ids + tables
         grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
         with closing(self._connect()) as conn:
+            has_semantics = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='kg_relation_semantics'"
+            ).fetchone()
+            sem_field = 'sem.orientation' if has_semantics else 'NULL'
+            sem_out_join = (
+                ' LEFT JOIN kg_relation_semantics sem ON sem.rel_type=e.rel_type '
+                'AND sem.src_kind=a.kind AND sem.dst_kind=n.kind'
+            ) if has_semantics else ''
+            sem_in_join = (
+                ' LEFT JOIN kg_relation_semantics sem ON sem.rel_type=e.rel_type '
+                'AND sem.src_kind=n.kind AND sem.dst_kind=a.kind'
+            ) if has_semantics else ''
             rows = conn.execute(
-                f'SELECT anchor_id, target_id, target_kind, rel_type, source_tables_json FROM ('
-                f'  SELECT e.src_id AS anchor_id, e.dst_id AS target_id, n.kind AS target_kind, '
-                f'         e.rel_type, e.source_tables_json '
-                f'  FROM kg_edges e JOIN kg_nodes n ON n.node_id = e.dst_id '
+                f'SELECT anchor_id, anchor_kind, target_id, target_kind, rel_type, direction, orientation, source_tables_json FROM ('
+                f'  SELECT e.src_id AS anchor_id, a.kind AS anchor_kind, e.dst_id AS target_id, n.kind AS target_kind, '
+                f'         e.rel_type, \'outgoing\' AS direction, {sem_field} AS orientation, e.source_tables_json '
+                f'  FROM kg_edges e JOIN kg_nodes a ON a.node_id = e.src_id JOIN kg_nodes n ON n.node_id = e.dst_id{sem_out_join} '
                 f'  WHERE e.src_id IN ({id_ph}) AND e.src_id != e.dst_id AND n.kind IN ({k_ph}) '
                 f'    AND e.scope_ref IN ({sc_ph}) '
                 f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
                 f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.dst_id AND v.scope_ref IN ({sc_ph})) '
                 f'  UNION ALL '
-                f'  SELECT e.dst_id AS anchor_id, e.src_id AS target_id, n.kind AS target_kind, '
-                f'         e.rel_type, e.source_tables_json '
-                f'  FROM kg_edges e JOIN kg_nodes n ON n.node_id = e.src_id '
+                f'  SELECT e.dst_id AS anchor_id, a.kind AS anchor_kind, e.src_id AS target_id, n.kind AS target_kind, '
+                f'         e.rel_type, \'incoming\' AS direction, {sem_field} AS orientation, e.source_tables_json '
+                f'  FROM kg_edges e JOIN kg_nodes a ON a.node_id = e.dst_id JOIN kg_nodes n ON n.node_id = e.src_id{sem_in_join} '
                 f'  WHERE e.dst_id IN ({id_ph}) AND e.src_id != e.dst_id AND n.kind IN ({k_ph}) '
                 f'    AND e.scope_ref IN ({sc_ph}) '
                 f'    AND EXISTS (SELECT 1 FROM kg_node_scope_views v WHERE v.node_id=e.src_id AND v.scope_ref IN ({sc_ph})) '
@@ -1203,8 +1228,62 @@ class SQLiteGraphIndex:
                 [id_json, k_json, sc_json, sc_json, sc_json, id_json, k_json, sc_json, sc_json, sc_json],
             )
             for row in rows:
+                direction = row['direction']
+                orient = row['orientation']
+                legacy = str(row['rel_type'] or '').casefold().replace('-', '_').replace(' ', '_')
+                if orient in (None, 'undeclared'):
+                    if legacy in {'has_child', 'has_children', 'parent_of'}:
+                        orient = 'parent_to_child'
+                    elif legacy in {'child_of', 'has_parent'}:
+                        orient = 'child_to_parent'
+                # Never invert parent-child hierarchies during subordinate drill-down!
+                if direction == 'outgoing' and orient == 'child_to_parent':
+                    continue
+                if direction == 'incoming' and orient == 'parent_to_child':
+                    continue
+                if row['anchor_kind'] == row['target_kind']:
+                    # Same-kind self-edges only expand downward along verified parent->child orientation.
+                    if not (
+                        (direction == 'outgoing' and orient == 'parent_to_child')
+                        or (direction == 'incoming' and orient == 'child_to_parent')
+                    ):
+                        continue
+                is_hierarchical = orient in {'parent_to_child', 'child_to_parent'}
+                padded_legacy = f'_{legacy}_'
+                is_dimension_slice = (
+                    '_by_' in padded_legacy
+                    or '_dimension_' in padded_legacy
+                    or legacy.startswith('dimension_')
+                    or legacy.endswith('_dimension')
+                )
+                is_containment = False
+                if not is_hierarchical and not is_dimension_slice:
+                    if direction == 'outgoing' and any(
+                        tok in padded_legacy for tok in ('_has_', '_contains_', '_includes_', '_owns_')
+                    ):
+                        is_containment = True
+                    elif direction == 'incoming' and any(
+                        tok in padded_legacy for tok in ('_belongs_to_', '_part_of_', '_member_of_')
+                    ):
+                        is_containment = True
+                if not is_hierarchical and not is_dimension_slice and direction == 'incoming' and any(
+                    tok in padded_legacy for tok in ('_has_', '_contains_', '_includes_', '_owns_')
+                ):
+                    continue
+                if not is_hierarchical and not is_dimension_slice and direction == 'outgoing' and any(
+                    tok in padded_legacy for tok in ('_belongs_to_', '_part_of_', '_member_of_')
+                ):
+                    continue
+                tier = 2 if is_hierarchical else (1 if is_containment else 0)
                 key = (row['anchor_id'], row['target_kind'], row['rel_type'])
-                bucket = grouped.setdefault(key, {'node_ids': [], 'seen': set(), 'tables': set()})
+                bucket = grouped.setdefault(
+                    key,
+                    {'node_ids': [], 'seen': set(), 'tables': set(), 'is_hierarchy': is_hierarchical, 'tier': tier},
+                )
+                if is_hierarchical:
+                    bucket['is_hierarchy'] = True
+                if tier > bucket['tier']:
+                    bucket['tier'] = tier
                 tid = row['target_id']
                 if tid not in bucket['seen']:
                     bucket['seen'].add(tid)
@@ -1218,7 +1297,7 @@ class SQLiteGraphIndex:
         loaded_samples = self.load_authorized_nodes(sample_node_ids, scopes=scope_list) if sample_node_ids else {}
         results: list[dict[str, Any]] = []
         for (anchor_id, target_kind, rel_type), bucket in sorted(
-            grouped.items(), key=lambda kv: (-len(kv[1]['node_ids']), kv[0])
+            grouped.items(), key=lambda kv: (-int(kv[1]['tier']), -len(kv[1]['node_ids']), kv[0])
         ):
             samples = []
             for nid in bucket['node_ids'][:sample_limit]:
@@ -1235,6 +1314,8 @@ class SQLiteGraphIndex:
                 'from_entity': anchor_id,
                 'target_kind': target_kind,
                 'relation': rel_type,
+                'is_hierarchy': bool(bucket['is_hierarchy']),
+                'hierarchy_tier': int(bucket['tier']),
                 'total_count': len(bucket['node_ids']),
                 'samples': samples,
                 'source_tables': sorted(bucket['tables']),

@@ -854,7 +854,12 @@ async function reloadConfiguration() {
   await action(async () => { closeDatabaseSource(); await refreshProjectConfig(); modelKey.value = ''; notify('已读取服务器配置') })
 }
 async function clearModelCredential() {
-  await action(async () => { credentials.value = await request<CredentialStatus>(`${path.value}/credentials/model`, { method: 'DELETE', headers: revisionHeaders() }); modelKey.value = ''; notify('已清除本机保存的模型密钥') })
+  await action(async () => {
+    await ensureSession(project.value!.project_id)
+    credentials.value = await request<CredentialStatus>(`${path.value}/credentials/model`, { method: 'DELETE', headers: revisionHeaders() })
+    modelKey.value = ''
+    notify('已清除本机保存的模型密钥')
+  })
 }
 async function previewFileMetadata(file: ProjectFile) {
   await request(`${path.value}/files/${encodeURIComponent(file.file_id)}/metadata`)

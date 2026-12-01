@@ -78,12 +78,18 @@ class RequestBoundary:
             expected=f"{scope.get('scheme','http')}://{host}"
             if origin not in ALLOWED_ORIGINS and origin!=expected:
                 return await error_response('origin_forbidden',403)(scope,receive,send)
+        cors_headers = {'Access-Control-Allow-Origin': origin, 'Vary': 'Origin'} if origin in ALLOWED_ORIGINS else {}
+        def boundary_error(code: str, status: int = 400) -> JSONResponse:
+            resp = error_response(code, status)
+            for hk, hv in cors_headers.items():
+                resp.headers[hk] = hv
+            return resp
         try:
             length=int(headers.get(b'content-length',b'0'))
             if length<0 or length>MAX_REQUEST_BYTES:
-                return await error_response('request_too_large',413)(scope,receive,send)
+                return await boundary_error('request_too_large',413)(scope,receive,send)
         except ValueError:
-            return await error_response('invalid_content_length')(scope,receive,send)
+            return await boundary_error('invalid_content_length')(scope,receive,send)
         received=0
         started=False
         async def limited_receive():
@@ -105,10 +111,10 @@ class RequestBoundary:
             return await self.app(scope,limited_receive,tracked_send)
         except LightGraphError as exc:
             if not started:
-                await error_response(exc.code,error_status(exc.code))(scope,receive,send)
+                await boundary_error(exc.code,error_status(exc.code))(scope,receive,send)
         except Exception:
             if not started:
-                await error_response('internal_error',500)(scope,receive,send)
+                await boundary_error('internal_error',500)(scope,receive,send)
 
 
 class InputModel(BaseModel):
@@ -172,7 +178,7 @@ class TestEmbeddingRequest(InputModel):
     api_key: SecretStr | None = None
     api_key_env: str | None = None
     allow_insecure_http: bool | None = None
-    timeout_seconds: float | None = Field(default=None, gt=0)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=120)
     dimensions: int | None = Field(default=None, gt=0)
     query_instruction: str | None = Field(default=None, max_length=1000)
 
@@ -410,6 +416,7 @@ def create_app(workspace_root: str|Path|None=None, *, frontend_dir: str|Path|Non
     @app.delete('/api/projects/{pid}')
     def remove_project(pid: str, x_workbench_session: str | None = Depends(project_session), if_match: str | None = Header(default=None)):
         from .deletion import delete_project
+        from .graph_view_cache import clear_project_graph_views
         with workspace.lock(pid):
             mutable(pid)
             credentials.require(pid, x_workbench_session)
@@ -418,6 +425,8 @@ def create_app(workspace_root: str|Path|None=None, *, frontend_dir: str|Path|Non
                 raise LightGraphError('retrieval_job_active')
             if analytics.active(pid):
                 raise LightGraphError('analytics_job_active')
+            project_root = workspace.project_path(pid)
+            clear_project_graph_views(project_root)
             result = delete_project(workspace, pid)
             manager.forget_run_summaries(pid)
             credentials.clear_project(pid)

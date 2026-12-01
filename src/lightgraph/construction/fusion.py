@@ -482,6 +482,7 @@ def prepare_graph(graph, policy, *, copy=True, self_contained=None, local_namesp
         if definition.get('identity_context_keys'):
             key_aliases = {source: target for target, source in rule.key_mapping.items()}
             definition['identity_context_keys'] = [key_aliases[key] for key in definition['identity_context_keys']]
+        definition['identity_scope'] = 'scoped' if definition.get('identity_context_keys') else 'global'
         definition.update(type=rule.canonical_type, key_names=sorted(rule.key_mapping), identity_domain=rule.identity_domain)
     for definition in result.get('definitions', {}).get('relations', []):
         for end in ('source_type', 'target_type'):
@@ -518,6 +519,9 @@ def prepare_graph(graph, policy, *, copy=True, self_contained=None, local_namesp
             names = original_key_names.get(original['type'], [])
             if physical and len(names) == len(physical):
                 support['original_key_values'] = {col: original['identity'][name] for col, name in zip(physical, names)}
+                orig_types = original.get('identity_types') or {}
+                if all(name in orig_types for name in names):
+                    support['original_key_types'] = {col: orig_types[name] for col, name in zip(physical, names)}
             if original not in support.setdefault('identity_origins', []):
                 support['identity_origins'].append(original)
             if rule.property_aliases or rule.property_normalizers:

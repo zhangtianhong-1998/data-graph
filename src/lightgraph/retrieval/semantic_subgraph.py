@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from itertools import combinations
+import math
 import re
 from typing import Any, Sequence
 
@@ -35,6 +36,7 @@ _TEMPORAL_PATTERNS = (
     re.compile(r'\b(?:FY|Q[1-4])\s*(?:20|19)?\d{2}\b', re.I),
     re.compile(
         r'(?:今年|去年|前年|明年|本年|当年|本月|上月|下月|本季度|上季度|本财年|上财年|'
+        r'当前|目前|现阶段|当期|本期|上期|当月|当季|至今|年初至今|'
         r'上半年|下半年|年初|年末|年底|季度初|季度末|'
         r'近\d+[年个月天周季]|最近\d+[年个月天周季]|同期|全年|分月|按月|逐月|按年|按季度|月度|年度|季度)'
     ),
@@ -55,19 +57,20 @@ _FRAMING_PATTERNS = (
     ),
     re.compile(
         r'(?:以及增长(?:情况|率)?|及增长(?:情况|率)?|和增长(?:情况|率)?|与增长(?:情况|率)?|同比增长(?:率)?|环比增长(?:率)?|'
-        r'同比|环比|增长率?|增速|趋势|变化|占比|比例|明细|表现|情况|数据|信息|结果|方面|左右|之间|相关|有关|清单|列表|名称)'
+        r'同比|环比|对比|相比|相较|增长率?|增速|趋势|变化|占比|比例|明细|表现|情况|数据|信息|结果|方面|左右|之间|相关|有关|清单|列表|名称)'
     ),
 )
 
 _DRILL_TRIGGER = re.compile(r'(各个|各|哪个|哪些|什么|所有|全部|下属|下辖|每个|每家|每位)\s*')
-_CLAUSE_SPLIT = re.compile(r'[，。！？；、,;!?/\n\t\r]+|\s+')
+_CLAUSE_SPLIT = re.compile(r'[，。！？；、,;!?/\n\t\r]+| {2,}')
 _SCRIPT_BOUNDARY = re.compile(r'([A-Za-z0-9][A-Za-z0-9_+.\-]*|[\u4e00-\u9fff]+)')
 _EDGE_FILLERS = re.compile(
     r'^(?:各个|各|关于|针对|对于|以及|还有|其中|他俩|他们|它们|的|及|与|和)+|'
     r'(?:各个|各|的|及|与|和|吗|呢|吧|啊|了|着|过|等|等等)+$'
 )
 _TRAILING_CONJUNCTIONS = frozenset({'和', '与', '及', '或', '的', '在', '里', '中', '下', '上', '各', '把', '对', '从', '到'})
-_SINGLE_CHAR_SUFFIXES = frozenset({'区', '部', '市', '省', '县', '类', '型', '线', '表', '项', '额', '量', '率', '数', '值', '中', '内', '下', '上', '各'})
+_ADMIN_SUFFIX_CHARS = frozenset({'区', '省', '市', '县', '部', '处'})
+_SINGLE_CHAR_NOISE = frozenset({'区', '部', '处', '市', '省', '县', '类', '型', '表', '项', '额', '量', '率', '值', '中', '内', '下', '上', '各'})
 _GENERIC_STOPWORDS = frozenset({
     '的', '了', '在', '是', '我', '有', '和', '与', '及', '或', '各', '各个', '这', '那', '其', '里', '中', '上', '下',
     '月', '年', '日', '天', '个', '家', '位', '种', '项', '条', '份', '谁', '他俩', '它们', '他们',
@@ -76,10 +79,74 @@ _GENERIC_STOPWORDS = frozenset({
     'me', 'analyze', 'analysis', 'data', 'trend', 'growth', 'year', 'month', 'this', 'last',
 })
 
-# Tight semantic acceptance gates for residual chunks without lexical matches (prevents junk entities like '是谁'->'KelvinV').
+# Tight semantic acceptance gates for residual chunks without lexical matches.
 _RESIDUAL_VECTOR_THRESHOLD_MULTI = 0.65
 _RESIDUAL_VECTOR_THRESHOLD_SOLE = 0.56
 _CHINESE_RE = re.compile(r'[\u4e00-\u9fff]')
+
+
+def _narrow_contexts(
+    active: list[dict[str, Any]],
+    incoming: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Intersect active business_context slices with incoming candidate contexts via _join_contexts."""
+    from .retriever import _join_contexts
+
+    if not incoming:
+        return active
+    next_active: list[dict[str, Any]] = []
+    seen_tokens: set[str] = set()
+    for prev in active:
+        for ctx in incoming:
+            merged = _join_contexts(prev, ctx)
+            if merged is not None:
+                tok = repr(merged)
+                if tok not in seen_tokens:
+                    seen_tokens.add(tok)
+                    next_active.append(merged)
+    return next_active[:12]
+
+
+def _obs_context_slices(observations: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    from lightgraph.construction.contexts import support_business_context
+
+    slices: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for obs in observations or ():
+        if not isinstance(obs, dict):
+            continue
+        norm_ctx = support_business_context(obs)
+        compact = {k: norm_ctx[k] for k in ('status', 'dimensions', 'value_types')}
+        tok = repr(compact)
+        if tok not in seen:
+            seen.add(tok)
+            slices.append(compact)
+    return slices
+
+
+def _edge_context_slices(retriever, edge: dict[str, Any]) -> list[dict[str, Any]]:
+    cohort_map = getattr(retriever, 'cohort_contexts', None) or {}
+    edge_cohorts = edge.get('cohorts') or ()
+    if cohort_map and edge_cohorts:
+        mapped = [cohort_map[c] for c in edge_cohorts if c in cohort_map]
+        if mapped:
+            return mapped
+    return _obs_context_slices(edge.get('observations') or ())
+
+
+def _edges_context_compatible(retriever, edges: Sequence[dict[str, Any]]) -> bool:
+    """Verify that multi-hop edges share at least one mutually compatible business_context slice."""
+    if len(edges) < 2:
+        return True
+    active: list[dict[str, Any]] = [{'status': 'global', 'dimensions': {}, 'value_types': {}}]
+    for edge in edges:
+        edge_contexts = _edge_context_slices(retriever, edge)
+        if not edge_contexts:
+            continue
+        active = _narrow_contexts(active, edge_contexts)
+        if not active:
+            return False
+    return True
 
 
 def _overlaps_protected(start: int, end: int, protected: Sequence[tuple[int, int]]) -> bool:
@@ -98,15 +165,25 @@ def _short_chinese_label(raw_type: str, description: str | None) -> str:
     return clean
 
 
-def _build_type_vocab(index, cohorts: Sequence[str]) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+def _build_type_vocab(
+    index,
+    cohorts: Sequence[str],
+    *,
+    permission_cohorts: Sequence[str] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
     """Build clean label & description lookups for authorized entity and relation types."""
     entity_labels: dict[str, str] = {}
     entity_descs: dict[str, str] = {}
     relation_labels: dict[str, str] = {}
     relation_descs: dict[str, str] = {}
+    perm = permission_cohorts if permission_cohorts is not None else cohorts
 
     if hasattr(index, 'entity_type_descriptions'):
-        for item in index.entity_type_descriptions(cohorts):
+        try:
+            ent_items = index.entity_type_descriptions(cohorts, permission_scopes=perm)
+        except TypeError:
+            ent_items = index.entity_type_descriptions(cohorts)
+        for item in ent_items:
             raw = item.get('type') or ''
             desc = (item.get('description') or '').strip()
             if not raw:
@@ -120,7 +197,11 @@ def _build_type_vocab(index, cohorts: Sequence[str]) -> tuple[dict[str, str], di
                 entity_descs.setdefault(clean, desc)
 
     if hasattr(index, 'relation_type_descriptions'):
-        for item in index.relation_type_descriptions(cohorts):
+        try:
+            rel_items = index.relation_type_descriptions(cohorts, permission_scopes=perm)
+        except TypeError:
+            rel_items = index.relation_type_descriptions(cohorts)
+        for item in rel_items:
             raw = item.get('type') or ''
             desc = (item.get('description') or '').strip()
             if not raw:
@@ -136,10 +217,16 @@ def _build_type_vocab(index, cohorts: Sequence[str]) -> tuple[dict[str, str], di
     return entity_labels, entity_descs, relation_labels, relation_descs
 
 
-def _kind_hint_map(index, cohorts: Sequence[str]) -> dict[str, set[str]]:
+def _kind_hint_map(
+    index,
+    cohorts: Sequence[str],
+    *,
+    permission_cohorts: Sequence[str] | None = None,
+) -> dict[str, set[str]]:
     """Map normalized entity kind names and concise type-definition tokens to authorized kinds."""
     kinds = index.authorized_kinds(cohorts)
     mapping: dict[str, set[str]] = defaultdict(set)
+    perm = permission_cohorts if permission_cohorts is not None else cohorts
     for kind in kinds:
         clean = clean_type_name(kind)
         norm = normalize_term(clean)
@@ -149,19 +236,32 @@ def _kind_hint_map(index, cohorts: Sequence[str]) -> dict[str, set[str]]:
                 if len(part) >= 3:
                     mapping[part].add(kind)
     if hasattr(index, 'entity_type_descriptions'):
-        for item in index.entity_type_descriptions(cohorts):
+        try:
+            defs = index.entity_type_descriptions(cohorts, permission_scopes=perm)
+        except TypeError:
+            defs = index.entity_type_descriptions(cohorts)
+        for item in defs:
             kind = item.get('type')
-            desc = normalize_term(item.get('description') or '')
-            if not kind or not desc:
+            raw_desc = (item.get('description') or '').strip()
+            if not kind or not raw_desc:
                 continue
-            for part in re.split(r'[，。；、,.;/\s与和及或的（）()：:]+', desc[:80]):
+            # Only index the primary head title before parenthetical notes/examples (e.g. avoid indexing '（中国区）' or '（分销售模式）').
+            head_title = normalize_term(re.split(r'[（(：:，,；;。\n]', raw_desc, maxsplit=1)[0])
+            if not head_title:
+                continue
+            for part in re.split(r'[、/\s与和及或的]+', head_title[:40]):
                 part = part.strip()
-                if 2 <= len(part) <= 8:
+                if 2 <= len(part) <= 7:
                     mapping[part].add(kind)
-                if len(part) >= 4 and re.fullmatch(r'[\u4e00-\u9fff]+', part):
-                    mapping[part[:2]].add(kind)
-                    if len(part) >= 5:
-                        mapping[part[:3]].add(kind)
+                if 3 <= len(part) <= 9 and re.fullmatch(r'[\u4e00-\u9fff]+', part):
+                    stem = re.sub(r'^(?:下辖|下属|上级|下级|所属|各级|企业|集团|标准|区域)', '', part)
+                    stem = re.sub(
+                        r'(?:[一二三四五1-5]级)?(?:业务部|维度轴|维度|指标项|指标|类型|对象|目录|架构|口径|明细|层级)$',
+                        '',
+                        stem,
+                    )
+                    if 2 <= len(stem) <= 6 and stem != part:
+                        mapping[stem].add(kind)
     return dict(mapping)
 
 
@@ -246,8 +346,10 @@ def _extract_drill_targets_and_strip_modifiers(
                 seen_mod.add(token)
                 modifiers.append(token)
 
-    kept_chars = [' ' if removed_mask[i] else ch for i, ch in enumerate(norm_query)]
-    cleaned = ' '.join(''.join(kept_chars).split())
+    # Use newline as clause delimiter where modifiers/drill-triggers were stripped so single spaces
+    # inside real entity names (e.g. 'SSD 部件', 'CloudEngine 5800 系列') stay intact!
+    kept_chars = ['\n' if removed_mask[i] else ch for i, ch in enumerate(norm_query)]
+    cleaned = re.sub(r'[ \t]*\n+[ \t]*', '\n', ''.join(kept_chars)).strip()
     return cleaned, modifiers, drill_targets
 
 
@@ -293,7 +395,7 @@ def _extract_clause_slots(
         segments.append((cursor, len(clause), clause[cursor:], 'residual'))
 
     # Local lexical compound-term protection: check if a short CJK exact match ('湖北', '中国') plus
-    # immediately following non-conjunction CJK suffix ('政企', '区') forms a real graph name prefix/substring.
+    # immediately following non-conjunction CJK suffix ('政企', '区') forms a real compound term.
     merged_segments: list[tuple[int, int, str, str]] = []
     idx = 0
     while idx < len(segments):
@@ -304,44 +406,57 @@ def _extract_clause_slots(
             nxt = segments[idx + 1]
             left_text = cur[2]
             right_raw = nxt[2]
-            right_cjk = re.match(r'^[\u4e00-\u9fff]{1,4}', right_raw)
-            if right_cjk and re.fullmatch(r'[\u4e00-\u9fff]{1,3}', left_text):
-                raw_suffix = right_cjk.group(0)
-                # Try longest valid suffix whose trailing character is NOT a conjunction like '和'/'与'/'及'/'的'.
-                chosen_len = 0
+            right_cjk = re.match(r'^[\u4e00-\u9fff]{1,6}', right_raw)
+            chosen_len = 0
+            if right_cjk and right_raw[0] not in _TRAILING_CONJUNCTIONS and re.fullmatch(r'[\u4e00-\u9fff]{1,3}', left_text):
+                raw_suffix = right_cjk.group(0)[:4]
                 for cand_len in range(len(raw_suffix), 0, -1):
                     cand_suf = raw_suffix[:cand_len]
                     if cand_suf[-1] in _TRAILING_CONJUNCTIONS:
                         continue
                     compound = left_text + cand_suf
-                    if cand_len == 1 and cand_suf in _SINGLE_CHAR_SUFFIXES:
+                    if cand_len == 1:
+                        if cand_suf not in _ADMIN_SUFFIX_CHARS:
+                            continue
                         lex_hits = retriever.index.search_lexical(compound, scopes=cohorts, limit=4, field='name')
-                        if any(h.get('match_type') in {'exact_name', 'prefix'} for h in lex_hits):
+                        if any(h.get('match_type') == 'exact_name' for h in lex_hits):
                             chosen_len = 1
                             break
-                        # Drop bare single-char administrative suffix like '区' from '中国区' cleanly.
-                        merged_segments.append(cur)
-                        remainder = right_raw[1:]
-                        if remainder:
-                            merged_segments.append((nxt[0] + 1, nxt[1], remainder, 'residual'))
-                        chosen_len = -1
-                        break
-                    if cand_len >= 2:
+                        # Attach standalone geographic suffix ('区'/'省'/'市') to place stem ('中国区') ONLY when
+                        # it sits at a boundary or does not start a real multi-char next word (never eat '数通'!).
+                        if cand_suf in {'区', '省', '市'} and (
+                            len(right_raw) == 1
+                            or right_raw[1] in (_TRAILING_CONJUNCTIONS | {'各', '每', '哪', '什', '所', '全'})
+                            or not retriever.index.search_lexical(right_raw[:2], scopes=cohorts, limit=1, field='name')
+                        ):
+                            chosen_len = 1
+                            break
+                    elif cand_len >= 2:
                         lex_hits = retriever.index.search_lexical(compound, scopes=cohorts, limit=4, field='name')
-                        if any(h.get('match_type') in {'exact_name', 'prefix', 'contains'} for h in lex_hits):
+                        if any(h.get('match_type') in {'exact_name', 'prefix'} for h in lex_hits):
                             chosen_len = cand_len
                             break
-                if chosen_len == -1:
-                    idx += 2
-                    continue
-                if chosen_len > 0:
-                    compound = left_text + raw_suffix[:chosen_len]
-                    merged_segments.append((cur[0], cur[1] + chosen_len, compound, 'compound_term'))
-                    remainder = right_raw[chosen_len:]
-                    if remainder:
-                        merged_segments.append((nxt[0] + chosen_len, nxt[1], remainder, 'residual'))
-                    idx += 2
-                    continue
+            elif right_cjk and len(right_cjk.group(0)) >= 3 and len(left_text) <= 6 and right_raw[0] in {'与', '和', '及'}:
+                # Protect true compound entity names containing internal '与'/'和'/'及' (e.g. 'ISP与传媒军团' -> 'ISP与传媒军团(L1)')
+                # ONLY when the full span is an exact/prefix match of an indexed entity name.
+                raw_suffix = right_cjk.group(0)
+                for cand_len in range(len(raw_suffix), 2, -1):
+                    cand_suf = raw_suffix[:cand_len]
+                    if cand_suf[-1] in _TRAILING_CONJUNCTIONS:
+                        continue
+                    compound = left_text + cand_suf
+                    lex_hits = retriever.index.search_lexical(compound, scopes=cohorts, limit=4, field='name')
+                    if any(h.get('match_type') in {'exact_name', 'prefix'} for h in lex_hits):
+                        chosen_len = cand_len
+                        break
+            if chosen_len > 0:
+                compound = left_text + right_raw[:chosen_len]
+                merged_segments.append((cur[0], cur[1] + chosen_len, compound, 'compound_term'))
+                remainder = right_raw[chosen_len:]
+                if remainder:
+                    merged_segments.append((nxt[0] + chosen_len, nxt[1], remainder, 'residual'))
+                idx += 2
+                continue
         merged_segments.append(cur)
         idx += 1
 
@@ -352,18 +467,19 @@ def _extract_clause_slots(
     for _, _, raw, src in merged_segments:
         if src in {'exact_term', 'compound_term'}:
             norm = normalize_term(raw)
-            if norm in kind_hints and src == 'exact_term':
-                hinted_kinds.update(kind_hints[norm])
             slots.append(QuerySlot(surface=raw, normalized=norm, source=src))
             continue
 
         # Split residual fragments at CJK / ASCII boundaries so '亚太ssd' or '欧洲isp' cleanly separate.
         for token_match in _SCRIPT_BOUNDARY.finditer(raw):
             part = _EDGE_FILLERS.sub('', token_match.group(0)).strip()
+            if len(part) >= 3 and part[-1] in {'里', '内'} and re.fullmatch(r'[\u4e00-\u9fff]+', part):
+                if not retriever.index.exact_names([part], scopes=cohorts, limit_per_term=1).get(normalize_term(part)):
+                    part = part[:-1]
             norm = normalize_term(part)
             if not norm or norm in _GENERIC_STOPWORDS:
                 continue
-            if len(norm) == 1 and (norm in _SINGLE_CHAR_SUFFIXES or norm.isdigit()):
+            if len(norm) == 1 and (norm in _SINGLE_CHAR_NOISE or norm.isdigit()):
                 ignored.append(part)
                 continue
             if re.fullmatch(r'[\d\-~./]+', norm):
@@ -374,23 +490,27 @@ def _extract_clause_slots(
                 exact = retriever.index.exact_names([norm], scopes=cohorts, limit_per_term=2)
                 if not exact.get(norm):
                     continue
-            # If a residual CJK span starts/ends with a known entity-type word (e.g. '行业存储' -> '行业' + '存储'),
-            # split off the type word so the remaining real concept can match cleanly!
+            # Only split a 4-8 char residual CJK span on a leading/trailing type word if the full
+            # compound has no lexical hit AND the remaining stem matches a real lexical term.
             split_done = False
             if re.fullmatch(r'[\u4e00-\u9fff]{4,8}', norm):
-                for prefix_len in (2, 3):
-                    head, tail = norm[:prefix_len], norm[prefix_len:]
-                    if head in kind_hints and len(tail) >= 2 and tail not in _GENERIC_STOPWORDS:
-                        hinted_kinds.update(kind_hints[head])
-                        slots.append(QuerySlot(surface=part[prefix_len:], normalized=tail, source='residual_chunk'))
-                        split_done = True
-                        break
-                    tail_head, tail_end = norm[:-prefix_len], norm[-prefix_len:]
-                    if tail_end in kind_hints and len(tail_head) >= 2 and tail_head not in _GENERIC_STOPWORDS:
-                        hinted_kinds.update(kind_hints[tail_end])
-                        slots.append(QuerySlot(surface=part[:-prefix_len], normalized=tail_head, source='residual_chunk'))
-                        split_done = True
-                        break
+                full_lex = retriever.index.search_lexical(part, scopes=cohorts, limit=2, field='name')
+                if not full_lex:
+                    for prefix_len in (2, 3):
+                        head, tail = norm[:prefix_len], norm[prefix_len:]
+                        if head in kind_hints and len(tail) >= 2 and tail not in _GENERIC_STOPWORDS:
+                            if retriever.index.search_lexical(part[prefix_len:], scopes=cohorts, limit=2, field='name'):
+                                hinted_kinds.update(kind_hints[head])
+                                slots.append(QuerySlot(surface=part[prefix_len:], normalized=tail, source='residual_chunk'))
+                                split_done = True
+                                break
+                        tail_head, tail_end = norm[:-prefix_len], norm[-prefix_len:]
+                        if tail_end in kind_hints and len(tail_head) >= 2 and tail_head not in _GENERIC_STOPWORDS:
+                            if retriever.index.search_lexical(part[:-prefix_len], scopes=cohorts, limit=2, field='name'):
+                                hinted_kinds.update(kind_hints[tail_end])
+                                slots.append(QuerySlot(surface=part[:-prefix_len], normalized=tail_head, source='residual_chunk'))
+                                split_done = True
+                                break
             if not split_done:
                 slots.append(QuerySlot(surface=part, normalized=norm, source='residual_chunk'))
 
@@ -422,36 +542,79 @@ def _score_slot_candidates(
         disp_norm = normalize_term(meta.get('display_name') or '')
         cn_norm = normalize_term(meta.get('chinese_name') or '')
         en_norm = normalize_term(meta.get('english_name') or '')
-        names = [n for n in (disp_norm, cn_norm, en_norm) if n]
-        exact_name = norm in names
-        name_contains = any(norm in n for n in names) if len(norm) >= 2 else False
+        primary_names = [n for n in (disp_norm, cn_norm, en_norm) if n]
+        alias_names = [normalize_term(a) for a in (meta.get('aliases') or ()) if normalize_term(a)]
 
-        if exact_name:
+        primary_exact = norm in primary_names
+        level_head_exact = False
+        if not primary_exact and len(norm) >= 2:
+            for pname in primary_names:
+                stripped_head = re.sub(
+                    r'\s*[（(](?:[lL]\d+|\d+级|[一二三四五六七八九十]+级|level\s*\d+)[)）]$',
+                    '',
+                    pname,
+                )
+                if stripped_head != pname and stripped_head == norm:
+                    level_head_exact = True
+                    break
+        admin_head_match = False
+        stem_exact_match = False
+        if not primary_exact and len(norm) >= 3 and norm[-1] in _ADMIN_SUFFIX_CHARS and disp_norm:
+            stem, suf = norm[:-1], norm[-1]
+            admin_head_match = bool(
+                re.fullmatch(
+                    re.escape(stem) + r'(?:地|大|分|片|辖|省|市)?' + re.escape(suf) + r'(?:部|处|局|委|中心)?',
+                    disp_norm,
+                )
+            )
+            stem_exact_match = suf in {'区', '省', '市'} and disp_norm == stem
+
+        corroborated_alias = (
+            norm in alias_names
+            and len(norm) >= 2
+            and (norm in disp_norm or (len(disp_norm) >= 2 and disp_norm in norm))
+        )
+        opaque_alias = norm in alias_names and not corroborated_alias
+        exact_name = primary_exact or level_head_exact or admin_head_match or corroborated_alias or stem_exact_match
+        name_contains = any(norm in n for n in primary_names) if len(norm) >= 2 else False
+
+        if primary_exact:
+            rel = 1.06 + (0.08 * (vec_score or 0.0))
+            confidence = 'exact'
+        elif admin_head_match or level_head_exact:
             rel = 1.05 + (0.08 * (vec_score or 0.0))
             confidence = 'exact'
+        elif corroborated_alias or stem_exact_match:
+            rel = 1.02 + (0.08 * (vec_score or 0.0))
+            confidence = 'exact'
+        elif opaque_alias:
+            rel = 0.90 + (0.08 * (vec_score or 0.0))
+            confidence = 'high'
         elif name_contains:
-            rel = 0.86 + (0.14 * (vec_score or 0.0))
+            extra_chars = min((len(n) - len(norm) for n in primary_names if norm in n), default=0)
+            rel = (0.88 if extra_chars <= 3 else 0.82) + (0.12 * (vec_score or 0.0))
             confidence = 'high'
         elif match_type == 'exact_code':
             looks_like_code = bool(re.search(r'[\d_]', norm)) or len(norm) >= 5
             rel = (0.98 if looks_like_code else 0.74) + (0.06 * (vec_score or 0.0))
             confidence = 'exact' if looks_like_code else 'high'
         elif match_type == 'prefix':
-            rel = 0.82 + (0.12 * (vec_score or 0.0))
+            rel = 0.80 + (0.12 * (vec_score or 0.0))
             confidence = 'high'
         elif vec_score is not None:
-            rel = vec_score + (0.06 if match_type == 'contains' else 0.0)
-            confidence = 'high' if (match_type == 'contains' or vec_score >= 0.78) else 'approximate'
-        elif match_type == 'contains':
-            rel = 0.62
-            confidence = 'high'
+            is_sub = match_type in {'substring', 'contains'}
+            rel = (0.82 * vec_score) + (0.03 if is_sub else 0.0)
+            confidence = 'high' if vec_score >= 0.78 else 'approximate'
+        elif match_type in {'substring', 'contains'}:
+            rel = 0.58
+            confidence = 'approximate'
         else:
             rel = 0.45
             confidence = 'approximate'
 
         degree = int(meta.get('degree') or 0)
         if degree > 0:
-            rel += 0.03
+            rel += 0.025 + min(0.03, 0.004 * math.log1p(degree))
         rrf = (1.0 / (60 + lr) if lr is not None else 0.0) + (1.0 / (60 + vr) if vr is not None else 0.0)
         rel += 0.15 * rrf
 
@@ -472,11 +635,15 @@ def _score_slot_candidates(
             'name_contains': name_contains,
         })
 
-    scored.sort(key=lambda item: (-item['relevance'], -int(item['degree'] > 0), item['node_id']))
+    scored.sort(key=lambda item: (-item['relevance'], -item['degree'], item['node_id']))
     has_exact = any(item['exact_name'] for item in scored)
     has_name_sub = any(item['name_contains'] for item in scored)
     if has_exact:
-        scored = [item for item in scored if item['exact_name'] or item['name_contains'] or item['lex_rank'] is not None]
+        # Never let non-containing partial lexical/vector hits (e.g. 'ISP与互联网军团(L1)') hijack an exact slot!
+        scored = [
+            item for item in scored
+            if item['exact_name'] or (item['name_contains'] and len(norm) <= 6) or item['match_type'] == 'exact_code'
+        ]
     elif has_name_sub:
         strong = [item for item in scored if item['name_contains'] or item['lex_rank'] is not None]
         vec_extras = [
@@ -484,27 +651,70 @@ def _score_slot_candidates(
             if item['lex_rank'] is None and item['vec_score'] is not None and item['vec_score'] >= 0.62
         ][:2]
         scored = strong[:max(1, limit - len(vec_extras))] + vec_extras
-        scored.sort(key=lambda item: (-item['relevance'], -int(item['degree'] > 0), item['node_id']))
-    return scored[:limit]
+        scored.sort(key=lambda item: (-item['relevance'], -item['degree'], item['node_id']))
+
+    # Diversify across (clean_kind, display_name) so duplicate clones of one type never crowd out sibling types.
+    diversified: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    kind_name_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for item in scored:
+        kn = (item['clean_kind'], item['display_name'])
+        if kind_name_counts[kn] < 2:
+            kind_name_counts[kn] += 1
+            diversified.append(item)
+        else:
+            overflow.append(item)
+    return (diversified + overflow)[:limit]
 
 
-def _node_filter_values(node: dict[str, Any], key_columns: Sequence[str]) -> dict[str, Any]:
+def _node_filter_values(
+    node: dict[str, Any],
+    key_columns: Sequence[str],
+    obs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bind physical table key_columns to exact observed values without guessing composite key order."""
+    cols = [str(c) for c in key_columns if c]
+    if not cols:
+        return {}
+    observation = obs or {}
+    orig = observation.get('original_key_values')
+    if isinstance(orig, dict) and all(col in orig for col in cols):
+        return {col: orig[col] for col in cols}
+    src_id = observation.get('source_identity')
+    if isinstance(src_id, dict) and isinstance(src_id.get('values'), list) and len(src_id['values']) == len(cols):
+        return dict(zip(cols, src_id['values']))
+    row_vals = (observation.get('row_context') or {}).get('values')
+    if isinstance(row_vals, dict) and all(col in row_vals for col in cols):
+        return {col: row_vals[col] for col in cols}
     identity = node.get('identity') or {}
     if not isinstance(identity, dict) or not identity:
         return {}
-    cols = [str(c) for c in key_columns if c]
-    if not cols:
-        return dict(identity)
-    mapped: dict[str, Any] = {}
+    knames = observation.get('identity_key_names')
+    if isinstance(knames, list) and len(knames) == len(cols) and all(kn in identity for kn in knames):
+        return {col: identity[kn] for col, kn in zip(cols, knames)}
     if all(col in identity for col in cols):
-        for col in cols:
-            mapped[col] = identity[col]
-        return mapped
-    if len(cols) == len(identity):
-        for col, val in zip(cols, identity.values()):
-            mapped[col] = val
-        return mapped
-    return dict(identity)
+        return {col: identity[col] for col in cols}
+    if len(cols) == 1 and len(identity) == 1:
+        return {cols[0]: next(iter(identity.values()))}
+    # For multi-column keys without explicit ordered key_names, match only unambiguous column/key names.
+    matched: dict[str, Any] = {}
+    used_keys: set[str] = set()
+    for col in cols:
+        col_low = col.casefold()
+        candidates = [
+            k for k in identity
+            if k not in used_keys and (
+                k.casefold() == col_low
+                or col_low.endswith('_' + k.casefold())
+                or k.casefold().endswith('_' + col_low)
+            )
+        ]
+        if len(candidates) != 1:
+            return {}
+        chosen_k = candidates[0]
+        used_keys.add(chosen_k)
+        matched[col] = identity[chosen_k]
+    return matched
 
 
 def _build_related_tables(
@@ -512,10 +722,13 @@ def _build_related_tables(
     edges: Sequence[dict[str, Any]],
     *,
     total_connected_slots: int = 0,
+    total_query_slots: int = 0,
     entity_labels: dict[str, str] | None = None,
     relation_labels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate physical tables, exact column=value filter bindings, relations, and property columns."""
+    from lightgraph.contracts import canonical
+
     elabels = entity_labels or {}
     rlabels = relation_labels or {}
     by_table: dict[str, dict[str, Any]] = {}
@@ -524,6 +737,9 @@ def _build_related_tables(
         return by_table.setdefault(table_name, {
             'table': table_name,
             'covered_slots': set(),
+            'bound_slots': set(),
+            'slot_contexts': defaultdict(list),  # slot -> list of compatible context slices on this table
+            'edge_contexts': [],
             'covered_node_ids': set(),
             'covered_nodes': {},
             'filter_bindings': {},  # (nid, tuple(cols)) -> binding dict
@@ -553,7 +769,7 @@ def _build_related_tables(
                 obs_tables.add(f'{sid}.{sch}.{src["table"]}' if sid else f'{sch}.{src["table"]}')
             tables.update(obs_tables)
             for tbl in obs_tables:
-                obs_by_table[tbl].append(prov)
+                obs_by_table[tbl].append(obs)
                 rec = entry(tbl)
                 rec['key_columns'].update(prov.get('key_columns') or ())
                 rec['property_columns'].update((prov.get('property_columns') or {}).values())
@@ -562,23 +778,59 @@ def _build_related_tables(
             rec['covered_node_ids'].add(nid)
             rec['covered_nodes'][nid] = disp
             rec['covered_slots'].update(slots)
+            obs_list = obs_by_table.get(tbl) or []
+            if slots and obs_list:
+                obs_slices = _obs_context_slices(obs_list)
+                for sl in slots:
+                    rec['slot_contexts'][sl].extend(obs_slices)
             if node.get('is_seed') or slots:
-                provs = obs_by_table.get(tbl) or [{}]
-                # Prefer an observation with explicit key_columns.
-                best_prov = next((p for p in provs if p.get('key_columns')), provs[0])
-                kcols = [str(c) for c in (best_prov.get('key_columns') or ()) if c]
-                values = _node_filter_values(node, kcols)
-                if values:
-                    bkey = (nid, tuple(kcols))
+                grouped_kcols: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+                for o in (obs_list or [{}]):
+                    prov = o.get('provenance') or {}
+                    kcols = tuple(str(c) for c in (prov.get('key_columns') or ()) if c)
+                    grouped_kcols[kcols].append(o)
+                # Prefer explicit key_columns groups over empty-column fallback.
+                non_empty_groups = {k: v for k, v in grouped_kcols.items() if k}
+                target_groups = non_empty_groups or grouped_kcols
+                for kcols_tuple, group_obs in target_groups.items():
+                    kcols = list(kcols_tuple)
+                    distinct_by_canon: dict[str, dict[str, Any]] = {}
+                    label_col: str | None = None
+                    for o in group_obs:
+                        prov = o.get('provenance') or {}
+                        if not label_col and prov.get('label_column'):
+                            label_col = prov['label_column']
+                        vals = _node_filter_values(node, kcols, o)
+                        if vals:
+                            distinct_by_canon[canonical(vals)] = vals
+                    if not distinct_by_canon:
+                        continue
+                    ordered_sets = [distinct_by_canon[ck] for ck in sorted(distinct_by_canon)]
+                    bkey = (nid, kcols_tuple)
+                    if len(ordered_sets) == 1:
+                        values_payload: dict[str, Any] = ordered_sets[0]
+                        extra_meta: dict[str, Any] = {}
+                    elif len(kcols) == 1:
+                        col0 = kcols[0]
+                        values_payload = {col0: [vs[col0] for vs in ordered_sets]}
+                        extra_meta = {'operator': 'in', 'value_sets': ordered_sets}
+                    else:
+                        values_payload = {
+                            col: [vs[col] for vs in ordered_sets]
+                            for col in kcols
+                        }
+                        extra_meta = {'operator': 'or_tuples', 'value_sets': ordered_sets}
                     rec['filter_bindings'][bkey] = {
                         'slot': '、'.join(slots) if slots else disp,
                         'entity': disp,
                         'kind': clean_kind,
                         'kind_label': kind_label,
-                        'columns': kcols or list(values.keys()),
-                        'values': values,
-                        **({'label_column': best_prov['label_column']} if best_prov.get('label_column') else {}),
+                        'columns': kcols or list(ordered_sets[0].keys()),
+                        'values': values_payload,
+                        **extra_meta,
+                        **({'label_column': label_col} if label_col else {}),
                     }
+                    rec['bound_slots'].update(slots)
 
     for edge in edges:
         src_node = node_lookup.get(edge['source'])
@@ -586,10 +838,12 @@ def _build_related_tables(
         clean_rel = clean_type_name(edge['relation'])
         rel_lbl = rlabels.get(edge['relation'], rlabels.get(clean_rel, clean_rel))
         tables = set(edge.get('source_tables') or ())
+        edge_obs_by_tbl: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for obs in edge.get('observations') or ():
             tables.update(obs.get('source_tables') or ())
             prov = obs.get('provenance') or {}
             for tbl in obs.get('source_tables') or ():
+                edge_obs_by_tbl[tbl].append(obs)
                 rec = entry(tbl)
                 rec['key_columns'].update(prov.get('source_key_columns') or ())
                 rec['key_columns'].update(prov.get('target_key_columns') or ())
@@ -600,17 +854,50 @@ def _build_related_tables(
             rec['edge_count'] += 1
             rec['relations'].add(clean_rel)
             rec['relation_labels'].add(rel_lbl)
+            if edge_obs_by_tbl.get(tbl):
+                rec['edge_contexts'].append(_obs_context_slices(edge_obs_by_tbl[tbl]))
             for ep in (src_node, dst_node):
                 if ep:
                     rec['covered_node_ids'].add(ep['id'])
                     rec['covered_nodes'][ep['id']] = ep.get('display_name') or ep['id']
                     rec['covered_slots'].update(ep.get('matched_slots') or ())
 
-    target_total = max(total_connected_slots, max((len(v['covered_slots']) for v in by_table.values()), default=0))
+    def _table_contexts_compatible(item: dict[str, Any]) -> bool:
+        active: list[dict[str, Any]] = [{'status': 'global', 'dimensions': {}, 'value_types': {}}]
+        for sl in sorted(item['covered_slots']):
+            slices = item['slot_contexts'].get(sl) or ()
+            if slices:
+                active = _narrow_contexts(active, slices)
+                if not active:
+                    return False
+        for e_slices in item['edge_contexts']:
+            if e_slices:
+                active = _narrow_contexts(active, e_slices)
+                if not active:
+                    return False
+        return True
+
+    target_total = max(
+        total_query_slots,
+        total_connected_slots,
+        max((len(v['covered_slots']) for v in by_table.values()), default=0),
+    )
+
+    def _is_single_table_sufficient(item: dict[str, Any]) -> bool:
+        return bool(
+            target_total > 0
+            and (total_query_slots == 0 or total_connected_slots >= total_query_slots)
+            and len(item['covered_slots']) >= target_total
+            and len(item['bound_slots']) >= target_total
+            and (item['edge_count'] > 0 or target_total == 1)
+            and _table_contexts_compatible(item)
+        )
+
     ranked = sorted(
         by_table.values(),
         key=lambda item: (
-            -int(target_total > 0 and len(item['covered_slots']) >= target_total and item['edge_count'] > 0),
+            -int(_is_single_table_sufficient(item)),
+            -len(item['bound_slots']),
             -len(item['covered_slots']),
             -item['edge_count'],
             -len(item['covered_node_ids']),
@@ -622,7 +909,7 @@ def _build_related_tables(
             'table': item['table'],
             'covered_slots': sorted(item['covered_slots']),
             'coverage': f"{len(item['covered_slots'])}/{target_total}" if target_total else '0/0',
-            'single_table_sufficient': bool(target_total > 0 and len(item['covered_slots']) >= target_total and (item['edge_count'] > 0 or target_total == 1)),
+            'single_table_sufficient': _is_single_table_sufficient(item),
             'covered_node_ids': sorted(item['covered_node_ids']),
             'covered_nodes': [item['covered_nodes'][nid] for nid in sorted(item['covered_node_ids'])],
             'filter_bindings': sorted(item['filter_bindings'].values(), key=lambda b: (b['slot'], b['entity'])),
@@ -671,7 +958,7 @@ def _format_identity_inline(identity: dict[str, Any]) -> str:
 
 
 def _render_narrative(pack: dict[str, Any]) -> str:
-    """Deterministic, zero-hallucination Chinese logical explanation of a minimal subgraph."""
+    """Deterministic template-based Chinese summary derived strictly from visible subgraph fields."""
     entities = pack.get('entities') or []
     relations = pack.get('relations') or []
     expansions = pack.get('hierarchy_expansions') or []
@@ -716,12 +1003,17 @@ def _render_narrative(pack: dict[str, Any]) -> str:
 
     # Hierarchy / drill-down expansions
     for exp in expansions:
-        sample_names = [s['name'] for s in exp.get('samples') or ()[:5]]
-        sample_str = f"（例如：{'、'.join(sample_names)}等）" if sample_names else ''
         target_lbl = exp['target_kind_label']
-        sentences.append(
-            f"层级/维度展开：「{exp['from_name']}」下关联【{target_lbl}】共 {exp['total_count']} 个{sample_str}。"
-        )
+        if exp.get('scoped_to_anchors') is False:
+            sentences.append(
+                f"维度分组轴：「{exp['from_name']}」支持按【{target_lbl}】分组展开（全库共 {exp['total_count']} 项，需结合已选实体条件在表内过滤）。"
+            )
+        else:
+            sample_names = [s['name'] for s in (exp.get('samples') or ())[:5]]
+            sample_str = f"（例如：{'、'.join(sample_names)}等）" if sample_names else ''
+            sentences.append(
+                f"层级/维度展开：「{exp['from_name']}」下关联【{target_lbl}】共 {exp['total_count']} 个{sample_str}。"
+            )
 
     # Approximate / gap notices
     approx = gaps.get('approximate_matches') or []
@@ -747,8 +1039,14 @@ def _render_narrative(pack: dict[str, Any]) -> str:
     return ' '.join(sentences)
 
 
-def _minimal_yaml_payload(query: str, subgraphs: Sequence[dict[str, Any]], *, include_data_bindings: bool) -> dict[str, Any]:
-    """Strip internal IDs into a clean, human- & agent-readable minimal structure for YAML/JSON export."""
+def _minimal_yaml_payload(
+    query: str,
+    subgraphs: Sequence[dict[str, Any]],
+    *,
+    include_data_bindings: bool,
+    selection: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strip internal IDs into a compact structure for YAML/JSON export while preserving active selection."""
     clean_subs = []
     for sg in subgraphs:
         entry: dict[str, Any] = {
@@ -788,10 +1086,16 @@ def _minimal_yaml_payload(query: str, subgraphs: Sequence[dict[str, Any]], *, in
                     'target_type': exp['target_kind'],
                     **({'target_type_label': exp['target_kind_label']} if exp['target_kind_label'] != exp['target_kind'] else {}),
                     'total_count': exp['total_count'],
-                    'samples': [
-                        {'name': s['name'], **({'identity': s['identity']} if s.get('identity') else {})}
-                        for s in exp.get('samples') or ()
-                    ],
+                    **({'scoped_to_anchors': False} if exp.get('scoped_to_anchors') is False else {}),
+                    **(
+                        {
+                            'samples': [
+                                {'name': s['name'], **({'identity': s['identity']} if s.get('identity') else {})}
+                                for s in exp.get('samples') or ()
+                            ]
+                        }
+                        if exp.get('samples') else {}
+                    ),
                 }
                 for exp in sg['hierarchy_expansions']
             ]
@@ -808,6 +1112,8 @@ def _minimal_yaml_payload(query: str, subgraphs: Sequence[dict[str, Any]], *, in
                         {
                             'entity': fb['entity'],
                             'values': fb['values'],
+                            **({'operator': fb['operator']} if fb.get('operator') else {}),
+                            **({'value_sets': fb['value_sets']} if fb.get('value_sets') else {}),
                             **({'label_column': fb['label_column']} if fb.get('label_column') else {}),
                         }
                         for fb in tbl.get('filter_bindings') or ()
@@ -817,16 +1123,38 @@ def _minimal_yaml_payload(query: str, subgraphs: Sequence[dict[str, Any]], *, in
                 for tbl in sg['data_bindings'][:4]
             ]
         clean_subs.append(entry)
-    return {'query': query, 'subgraphs': clean_subs}
+    return {
+        'query': query,
+        **({'business_context': dict(selection)} if selection else {}),
+        'subgraphs': clean_subs,
+    }
 
 
-def _render_yaml_context(query: str, subgraphs: Sequence[dict[str, Any]], *, include_data_bindings: bool) -> str:
-    payload = _minimal_yaml_payload(query, subgraphs, include_data_bindings=include_data_bindings)
+def _render_yaml_context(
+    query: str,
+    subgraphs: Sequence[dict[str, Any]],
+    *,
+    include_data_bindings: bool,
+    selection: dict[str, Any] | None = None,
+) -> str:
+    payload = _minimal_yaml_payload(
+        query, subgraphs, include_data_bindings=include_data_bindings, selection=selection,
+    )
     return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False, width=120).strip()
 
 
-def _render_markdown_context(query: str, subgraphs: Sequence[dict[str, Any]], *, include_data_bindings: bool) -> str:
-    lines = [f'# 语义子图上下文：{query}', '']
+def _render_markdown_context(
+    query: str,
+    subgraphs: Sequence[dict[str, Any]],
+    *,
+    include_data_bindings: bool,
+    selection: dict[str, Any] | None = None,
+) -> str:
+    lines = [f'# 语义子图上下文：{query}']
+    if selection:
+        scope_str = ', '.join(f'{k}={v}' for k, v in sorted(selection.items()))
+        lines.append(f'适用业务范围：`{scope_str}`')
+    lines.append('')
     if not subgraphs:
         lines.append('未命中与当前查询匹配的授权图谱实体。')
         return '\n'.join(lines)
@@ -852,8 +1180,14 @@ def _render_markdown_context(query: str, subgraphs: Sequence[dict[str, Any]], *,
             lines.append('')
             lines.append('**层级/维度展开**')
             for exp in sg['hierarchy_expansions']:
-                names = '、'.join(s['name'] for s in (exp.get('samples') or ())[:6])
-                lines.append(f"- {exp['from_name']} → **{exp['target_kind_label']}**（共 {exp['total_count']} 个：{names}）")
+                if exp.get('scoped_to_anchors') is False:
+                    lines.append(
+                        f"- {exp['from_name']} → **{exp['target_kind_label']}**（全库共 {exp['total_count']} 项，需结合过滤条件在表内分组取数）"
+                    )
+                else:
+                    names = '、'.join(s['name'] for s in (exp.get('samples') or ())[:6])
+                    suffix = f'：{names}' if names else ''
+                    lines.append(f"- {exp['from_name']} → **{exp['target_kind_label']}**（共 {exp['total_count']} 个{suffix}）")
         if include_data_bindings and sg.get('data_bindings'):
             lines.append('')
             lines.append('**数据落点与过滤条件**')
@@ -861,7 +1195,16 @@ def _render_markdown_context(query: str, subgraphs: Sequence[dict[str, Any]], *,
                 tag = '单表可出数' if tbl['single_table_sufficient'] else f"覆盖 {tbl['coverage']}"
                 lines.append(f"- `{tbl['table']}`（{tag}）")
                 for fb in tbl.get('filter_bindings') or ():
-                    cond = ', '.join(f"`{k} = {v!r}`" for k, v in fb['values'].items())
+                    if fb.get('operator') == 'or_tuples' and fb.get('value_sets'):
+                        cond = ' OR '.join(
+                            '(' + ', '.join(f"`{k} = {v!r}`" for k, v in vs.items()) + ')'
+                            for vs in fb['value_sets']
+                        )
+                    else:
+                        cond = ', '.join(
+                            f"`{k} IN ({', '.join(repr(x) for x in v)})`" if isinstance(v, list) else f"`{k} = {v!r}`"
+                            for k, v in fb['values'].items()
+                        )
                     lines.append(f"  - {fb['entity']}：{cond}")
                 if tbl.get('property_columns'):
                     cols = ', '.join(f"`{c}`" for c in tbl['property_columns'][:10])
@@ -910,8 +1253,12 @@ def retrieve_semantic_subgraph(
         'related_tables': [],
         'subgraphs': [],
         'narrative': '当前授权范围内未命中与问句匹配的图谱实体。',
-        'markdown_context': _render_markdown_context(query, [], include_data_bindings=include_data_bindings),
-        'yaml_context': _render_yaml_context(query, [], include_data_bindings=include_data_bindings),
+        'markdown_context': _render_markdown_context(
+            query, [], include_data_bindings=include_data_bindings, selection=selection,
+        ),
+        'yaml_context': _render_yaml_context(
+            query, [], include_data_bindings=include_data_bindings, selection=selection,
+        ),
         'subgraph': {
             'status': 'empty',
             'connectivity': 'none',
@@ -934,12 +1281,16 @@ def retrieve_semantic_subgraph(
 
     # 1. Domain-agnostic drill-down detection, modifier stripping, and clause-aware anchor extraction.
     known_terms = retriever.index.terms_in_text(query, cohorts, field='all')
+    known_norm_set = {normalize_term(t) for t in known_terms if len(normalize_term(t)) >= 2}
     sorted_terms = sorted(
         {(normalize_term(t), t) for t in known_terms if len(normalize_term(t)) >= 2},
         key=lambda pair: (-len(pair[0]), pair[0]),
     )
-    kind_hints = _kind_hint_map(retriever.index, cohorts)
-    entity_labels, entity_descs, relation_labels, relation_descs = _build_type_vocab(retriever.index, cohorts)
+    permission_cohorts = retriever.authorized_cohorts(scope_list, None)
+    kind_hints = _kind_hint_map(retriever.index, cohorts, permission_cohorts=permission_cohorts)
+    entity_labels, entity_descs, relation_labels, relation_descs = _build_type_vocab(
+        retriever.index, cohorts, permission_cohorts=permission_cohorts,
+    )
     cleaned_query, query_modifiers, drill_targets = _extract_drill_targets_and_strip_modifiers(query, known_terms, kind_hints)
 
     raw_slots: list[QuerySlot] = []
@@ -948,10 +1299,16 @@ def retrieve_semantic_subgraph(
     dropped_phrases: list[str] = []
     unresolved_terms: list[str] = []
     seen_norm: set[str] = set()
+    negated_clause_re = re.compile(r'^(?:除了?|排除|剔除)\s*(.+?)\s*(?:以外|之外)?$')
 
     for clause in _CLAUSE_SPLIT.split(cleaned_query):
         clause = clause.strip()
         if not clause:
+            continue
+        if normalize_term(clause) not in known_norm_set and negated_clause_re.match(clause):
+            dropped_phrases.append(clause)
+            if clause not in query_modifiers:
+                query_modifiers.append(clause)
             continue
         c_slots, c_kinds, c_ignored = _extract_clause_slots(
             clause,
@@ -975,12 +1332,26 @@ def retrieve_semantic_subgraph(
         except Exception:
             parsed = None
         if isinstance(parsed, dict):
+            excluded_norms = {
+                normalize_term(item)
+                for item in (parsed.get('exclusions') or ())
+                if normalize_term(item)
+            }
+            if excluded_norms:
+                kept_slots: list[QuerySlot] = []
+                for slot in raw_slots:
+                    if slot.normalized in excluded_norms:
+                        dropped_phrases.append(slot.surface)
+                        seen_norm.discard(slot.normalized)
+                    else:
+                        kept_slots.append(slot)
+                raw_slots = kept_slots
             for entry in parsed.get('equivalents') or ():
                 if isinstance(entry, dict) and entry.get('text') and entry.get('names'):
                     equivalents_by_slot[normalize_term(entry['text'])].extend(entry['names'][:3])
             for mention in parsed.get('mentions') or ():
                 norm = normalize_term(mention)
-                if norm and norm not in seen_norm and norm not in _GENERIC_STOPWORDS:
+                if norm and norm not in excluded_norms and norm not in seen_norm and norm not in _GENERIC_STOPWORDS:
                     if not any(norm in s or s in norm for s in seen_norm):
                         seen_norm.add(norm)
                         raw_slots.append(QuerySlot(surface=mention, normalized=norm, source='model_mention'))
@@ -999,19 +1370,25 @@ def retrieve_semantic_subgraph(
 
     vec_queries: list[str] = []
     vec_query_slot_map: list[int] = []
+    lex_limit = max(48, candidate_limit * 6)
     for idx, slot in enumerate(raw_slots):
         lex_hits = (
-            retriever.index.search_lexical(slot.surface, scopes=cohorts, limit=max(16, candidate_limit * 2), field='all')
+            retriever.index.search_lexical(slot.surface, scopes=cohorts, limit=lex_limit, field='all')
             if effective_method in {'hybrid', 'keyword'} else []
         )
-        if not lex_hits and effective_method in {'hybrid', 'keyword'} and len(slot.surface) >= 3 and slot.surface[-1] in {'区', '省', '市'}:
-            lex_hits = retriever.index.search_lexical(slot.surface[:-1], scopes=cohorts, limit=max(16, candidate_limit * 2), field='all')
+        stem_query: str | None = None
+        if (len(slot.surface) >= 3 and slot.surface[-1] in _ADMIN_SUFFIX_CHARS
+                and not any(h.get('match_type') == 'exact_name' for h in lex_hits)):
+            stem_query = slot.surface[:-1]
+            if effective_method in {'hybrid', 'keyword'}:
+                lex_hits.extend(retriever.index.search_lexical(stem_query, scopes=cohorts, limit=lex_limit, field='all'))
         for eq in equivalents_by_slot.get(slot.normalized, ()):
-            lex_hits.extend(retriever.index.search_lexical(eq, scopes=cohorts, limit=6, field='all'))
+            lex_hits.extend(retriever.index.search_lexical(eq, scopes=cohorts, limit=12, field='all'))
         dedup_lex: dict[str, dict[str, Any]] = {}
         for h in lex_hits:
-            if h['node_id'] not in dedup_lex:
-                dedup_lex[h['node_id']] = h
+            nid = h['node_id']
+            if nid not in dedup_lex or float(h.get('score') or 0.0) > float(dedup_lex[nid].get('score') or 0.0):
+                dedup_lex[nid] = h
         lex_list = list(dedup_lex.values())
         lex_per_slot.append(lex_list)
         all_candidate_ids.update(dedup_lex)
@@ -1019,17 +1396,25 @@ def retrieve_semantic_subgraph(
         if effective_method in {'hybrid', 'vector'}:
             vec_queries.append(slot.surface)
             vec_query_slot_map.append(idx)
+            if stem_query:
+                vec_queries.append(stem_query)
+                vec_query_slot_map.append(idx)
             for eq in equivalents_by_slot.get(slot.normalized, ())[:2]:
                 vec_queries.append(eq)
                 vec_query_slot_map.append(idx)
 
     if vec_queries and retriever.embedder is not None and retriever.vectors is not None:
-        q_vectors = (
-            retriever.embedder.embed_queries(vec_queries)
-            if hasattr(retriever.embedder, 'embed_queries')
-            else retriever.embedder.embed(vec_queries)
-        )
-        if not (retriever.vector_dim > 0 and q_vectors.ndim == 2 and q_vectors.shape[1] != retriever.vector_dim):
+        try:
+            q_vectors = (
+                retriever.embedder.embed_queries(vec_queries)
+                if hasattr(retriever.embedder, 'embed_queries')
+                else retriever.embedder.embed(vec_queries)
+            )
+        except Exception:
+            if method == 'vector':
+                raise
+            q_vectors = None
+        if q_vectors is not None and not (retriever.vector_dim > 0 and q_vectors.ndim == 2 and q_vectors.shape[1] != retriever.vector_dim):
             per_slot_vec: list[dict[str, dict[str, Any]]] = [{} for _ in raw_slots]
             for field in ('name', 'all'):
                 batches = retriever.vectors.search_batch(q_vectors, scopes=cohorts, top_k=max(12, candidate_limit), field=field)
@@ -1102,14 +1487,23 @@ def retrieve_semantic_subgraph(
     if len(active_slots) == 1:
         cands = active_slots[0]['candidates']
         seen_kinds: set[str] = set()
+        seen_names: set[str] = set()
         best_rel = cands[0]['relevance']
         for cand in cands:
             if len(ranked_plans) >= k_subgraphs:
                 break
             ck = cand['clean_kind']
-            if ranked_plans and (ck in seen_kinds or cand['relevance'] < best_rel - 0.16):
-                continue
+            cname = str(cand.get('display_name') or cand['node_id'])
+            if ranked_plans:
+                is_caliber_alt = (
+                    cname not in seen_names
+                    and (cand['exact_name'] or cand['name_contains'])
+                    and cand['relevance'] >= best_rel - 0.08
+                )
+                if (ck in seen_kinds and not is_caliber_alt) or cand['relevance'] < best_rel - 0.16:
+                    continue
             seen_kinds.add(ck)
+            seen_names.add(cname)
             chosen_map = {0: cand['node_id']}
             rep_budget = min(max_edges, 10)
             node_budget = min(max_nodes, 10)
@@ -1152,9 +1546,11 @@ def retrieve_semantic_subgraph(
             if len(bucket) > 3:
                 del bucket[3:]
 
+        edge_by_id: dict[str, dict[str, Any]] = {}
         # Step 3a: 1-hop direct edges among ALL anchor candidates (safe for any hub degree!).
         direct_edges = retriever.index.edges_between(all_seed_ids, scopes=cohorts, max_edges=512)
         for edge in direct_edges:
+            edge_by_id[edge['id']] = edge
             u, v = edge['source'], edge['target']
             tbls = frozenset(edge['source_tables'])
             add_bridge(u, v, 1, (), (edge['id'],), len(tbls), tbls)
@@ -1169,6 +1565,7 @@ def retrieve_semantic_subgraph(
         for si, cids in enumerate(slot_cand_ids):
             for u in cids:
                 for edge in adj_low.get(u, ()):
+                    edge_by_id.setdefault(edge['id'], edge)
                     by_middle[edge['neighbor']].append((si, u, edge))
 
         for mid_node, arrivals in by_middle.items():
@@ -1193,6 +1590,8 @@ def retrieve_semantic_subgraph(
                         for e1 in e1s:
                             t1 = frozenset(e1['source_tables'])
                             for e2 in e2s:
+                                if not _edges_context_compatible(retriever, (e1, e2)):
+                                    continue
                                 t2 = frozenset(e2['source_tables'])
                                 shared = len(t1 & t2)
                                 add_bridge(u, v, 2, (mid_node,), tuple(sorted((e1['id'], e2['id']))), shared, t1 | t2)
@@ -1221,6 +1620,7 @@ def retrieve_semantic_subgraph(
                 if all_frontier_ids:
                     mid_edges = retriever.index.edges_between(all_frontier_ids, scopes=cohorts, max_edges=256)
                     for edge in mid_edges:
+                        edge_by_id[edge['id']] = edge
                         w1, w2 = edge['source'], edge['target']
                         t_mid = frozenset(edge['source_tables'])
                         for s1, s2 in missing_pairs:
@@ -1228,6 +1628,8 @@ def retrieve_semantic_subgraph(
                                 if left_w in frontier_by_slot[s1] and right_w in frontier_by_slot[s2]:
                                     u, e1 = frontier_by_slot[s1][left_w]
                                     v, e2 = frontier_by_slot[s2][right_w]
+                                    if not _edges_context_compatible(retriever, (e1, edge, e2)):
+                                        continue
                                     t1, t2 = frozenset(e1['source_tables']), frozenset(e2['source_tables'])
                                     shared = len(t1 & t_mid & t2) or len((t1 & t_mid) | (t_mid & t2))
                                     add_bridge(
@@ -1238,16 +1640,24 @@ def retrieve_semantic_subgraph(
                                         t1 | t_mid | t2,
                                     )
 
+        node_ctx_cache: dict[str, list[dict[str, Any]]] = {
+            nid: _obs_context_slices(meta.get('observations') or ())
+            for nid, meta in node_meta.items()
+        }
+        edge_ctx_cache: dict[str, list[dict[str, Any]]] = {
+            eid: _edge_context_slices(retriever, eobj)
+            for eid, eobj in edge_by_id.items()
+        }
+
         def best_bridge_between(u: str, v: str, *, slot_u: int, slot_v: int):
             if u == v:
                 cu, cv = cand_info.get((slot_u, u)), cand_info.get((slot_v, v))
                 if (cu and cv and (cu['exact_name'] or cu['name_contains'])
                         and (cv['exact_name'] or cv['name_contains'])):
-                    return (0, 1, (), (), frozenset())
-                return None
+                    return [(0, 1, (), (), frozenset())]
+                return []
             key = (u, v) if u < v else (v, u)
-            b_list = pair_bridges.get(key)
-            return b_list[0] if b_list else None
+            return pair_bridges.get(key) or []
 
         def build_steiner(root_slot: int, root_id: str, *, pinned: dict[int, str] | None = None):
             chosen: dict[int, str] = {root_slot: root_id}
@@ -1255,6 +1665,10 @@ def retrieve_semantic_subgraph(
             used_mids: set[str] = set()
             used_tables: list[frozenset[str]] = []
             used_bridges: list[tuple[int, int, str, str, tuple[str, ...], tuple[str, ...]]] = []
+            tree_contexts: list[dict[str, Any]] = _narrow_contexts(
+                [{'status': 'global', 'dimensions': {}, 'value_types': {}}],
+                node_ctx_cache.get(root_id, ()),
+            ) or [{'status': 'global', 'dimensions': {}, 'value_types': {}}]
 
             remaining = [si for si in range(len(active_slots)) if si != root_slot]
             while remaining:
@@ -1269,35 +1683,54 @@ def retrieve_semantic_subgraph(
                         else active_slots[si]['candidates']
                     )
                     best_slot_rel = best_rel_by_slot[si]
+                    top_slot_cand = active_slots[si]['candidates'][0]
                     for cand in cands_for_slot:
                         cid = cand['node_id']
                         if cid in chosen_ids and not (cand['exact_name'] or cand['name_contains']):
                             continue
+                        # Never swap an exact/high-confidence slot entity for a weak approximate distractor just to force connectivity!
+                        if cand is not top_slot_cand and best_slot_rel >= 0.95 and (
+                            cand['match_confidence'] == 'approximate'
+                            or cand['relevance'] < best_slot_rel - 0.22
+                        ):
+                            continue
+                        cand_contexts = _narrow_contexts(tree_contexts, node_ctx_cache.get(cid, ()))
+                        if not cand_contexts:
+                            continue
                         is_top_tier = int(cand['relevance'] >= best_slot_rel - 0.14)
                         for existing_slot, existing_id in tree_anchors:
-                            br = best_bridge_between(existing_id, cid, slot_u=existing_slot, slot_v=si)
-                            if br is None:
-                                continue
-                            hops, shared_tbls, mids, eids, tbls = br
-                            reuses_mid = int(bool(used_mids and set(mids) & used_mids))
-                            reuses_table = int(any(tbls & prev for prev in used_tables)) if used_tables else 0
-                            new_edge_cost = len(set(eids) - used_edges)
-                            # Anchor semantic tier comes BEFORE minor topology tiebreakers (fixes Q#97!).
-                            attach_key = (
-                                is_top_tier,
-                                -hops,
-                                reuses_mid,
-                                round(cand['relevance'], 2),
-                                -new_edge_cost,
-                                int(shared_tbls > 0),
-                                reuses_table,
-                            )
-                            if best_attach_key is None or attach_key > best_attach_key:
-                                best_attach_key = attach_key
-                                best_attach = (si, cid, existing_slot, existing_id, mids, eids, tbls)
+                            bridges = best_bridge_between(existing_id, cid, slot_u=existing_slot, slot_v=si)
+                            for br in bridges:
+                                hops, shared_tbls, mids, eids, tbls = br
+                                next_ctx = cand_contexts
+                                for eid in eids:
+                                    ec = edge_ctx_cache.get(eid)
+                                    if ec:
+                                        next_ctx = _narrow_contexts(next_ctx, ec)
+                                        if not next_ctx:
+                                            break
+                                if not next_ctx:
+                                    continue
+                                reuses_mid = int(bool(used_mids and set(mids) & used_mids))
+                                reuses_table = int(any(tbls & prev for prev in used_tables)) if used_tables else 0
+                                new_edge_cost = len(set(eids) - used_edges)
+                                # Anchor semantic tier comes before minor topology tiebreakers.
+                                attach_key = (
+                                    is_top_tier,
+                                    -hops,
+                                    reuses_mid,
+                                    round(cand['relevance'], 2),
+                                    -new_edge_cost,
+                                    int(shared_tbls > 0),
+                                    reuses_table,
+                                )
+                                if best_attach_key is None or attach_key > best_attach_key:
+                                    best_attach_key = attach_key
+                                    best_attach = (si, cid, existing_slot, existing_id, mids, eids, tbls, next_ctx)
+                                break
                 if best_attach is None:
                     break
-                si, cid, ex_slot, ex_id, mids, eids, tbls = best_attach
+                si, cid, ex_slot, ex_id, mids, eids, tbls, tree_contexts = best_attach
                 chosen[si] = cid
                 used_edges.update(eids)
                 used_mids.update(mids)
@@ -1336,24 +1769,39 @@ def retrieve_semantic_subgraph(
 
         all_plans: list[tuple[tuple, dict[int, str], set[str], set[str], list[tuple]]] = []
         for si, s in enumerate(active_slots):
-            for cand in s['candidates'][:4]:
+            slot_best_rel = best_rel_by_slot[si]
+            for ci, cand in enumerate(s['candidates'][:4]):
+                if ci > 0 and slot_best_rel >= 0.95 and (
+                    cand['match_confidence'] == 'approximate'
+                    or cand['relevance'] < slot_best_rel - 0.22
+                ):
+                    continue
                 all_plans.append(build_steiner(si, cand['node_id']))
 
-        # Also explore genuinely distinct dimension-axis alternatives for ambiguous slots (e.g. '分销' across kinds).
+        # Explore genuinely distinct dimension-axis or same-kind caliber alternatives for ambiguous slots.
         if all_plans and k_subgraphs > 1:
             all_plans.sort(key=lambda item: item[0], reverse=True)
             top_chosen = all_plans[0][1]
             for si, s in enumerate(active_slots):
                 if si not in top_chosen:
                     continue
-                chosen_kind = cand_info[si, top_chosen[si]]['clean_kind']
+                top_cand = cand_info[si, top_chosen[si]]
+                chosen_kind = top_cand['clean_kind']
                 seen_alt_kinds = {chosen_kind}
+                seen_alt_names = {str(top_cand.get('display_name') or top_cand['node_id'])}
                 for cand in s['candidates']:
-                    if cand['clean_kind'] in seen_alt_kinds:
+                    cname = str(cand.get('display_name') or cand['node_id'])
+                    is_caliber_alt = (
+                        cname not in seen_alt_names
+                        and (cand['exact_name'] or cand['name_contains'])
+                        and cand['relevance'] >= best_rel_by_slot[si] - 0.08
+                    )
+                    if cand['clean_kind'] in seen_alt_kinds and not is_caliber_alt:
                         continue
                     if cand['relevance'] < best_rel_by_slot[si] - 0.18:
                         continue
                     seen_alt_kinds.add(cand['clean_kind'])
+                    seen_alt_names.add(cname)
                     all_plans.append(build_steiner(si, cand['node_id'], pinned={si: cand['node_id']}))
 
         all_plans.sort(key=lambda item: item[0], reverse=True)
@@ -1370,7 +1818,7 @@ def retrieve_semantic_subgraph(
                     if (sc[0] < best_sc[0] or sc[1] < best_sc[1]
                             or sc[3] < best_sc[3] - 0.15 or len(u_edges) > best_edge_count + 1):
                         continue
-                sig = tuple(sorted((si, cand_info[si, nid]['clean_kind']) for si, nid in chosen_map.items()))
+                sig = tuple(sorted((si, nid) for si, nid in chosen_map.items()))
                 if sig in seen_sigs:
                     continue
                 seen_sigs.add(sig)
@@ -1389,16 +1837,30 @@ def retrieve_semantic_subgraph(
         bridge_node_ids = set(plan_mids_raw) - chosen_node_set
         bridge_records: list[dict[str, Any]] = []
 
-        # Tighten direct 1-hop closure between chosen anchors without adding nodes.
+        # Tighten direct 1-hop closure between chosen anchors ONLY when mutually context-compatible.
         if len(chosen_node_set) >= 2 and len(selected_edge_ids) < max_edges:
             closure = retriever.index.edges_between(chosen_node_set, scopes=cohorts, max_edges=max(0, max_edges - len(selected_edge_ids)))
+            plan_ctx: list[dict[str, Any]] = [{'status': 'global', 'dimensions': {}, 'value_types': {}}]
+            for nid in sorted(chosen_node_set):
+                n_meta = node_meta.get(nid)
+                if n_meta:
+                    plan_ctx = _narrow_contexts(plan_ctx, _obs_context_slices(n_meta.get('observations') or ())) or plan_ctx
+            for eid in sorted(selected_edge_ids):
+                existing_edge = next((ce for ce in closure if ce['id'] == eid), None)
+                if existing_edge:
+                    plan_ctx = _narrow_contexts(plan_ctx, _edge_context_slices(retriever, existing_edge)) or plan_ctx
             seen_pair_rel: set[tuple[str, str, str]] = set()
             for edge in closure:
+                ec = _edge_context_slices(retriever, edge)
+                trial_ctx = _narrow_contexts(plan_ctx, ec) if ec else plan_ctx
+                if not trial_ctx:
+                    continue
                 pair = tuple(sorted((edge['source'], edge['target'])))
                 key = (pair[0], pair[1], clean_type_name(edge['relation']))
                 if key not in seen_pair_rel and len(selected_edge_ids) < max_edges:
                     seen_pair_rel.add(key)
                     selected_edge_ids.add(edge['id'])
+                    plan_ctx = trial_ctx
 
         for ex_slot, si, ex_id, cid, mids, eids in plan_bridges_raw:
             bridge_records.append({
@@ -1422,59 +1884,119 @@ def retrieve_semantic_subgraph(
             chosen_node_ids.add(edge['target'])
         hydrated_nodes = retriever.index.load_authorized_nodes(chosen_node_ids, scopes=cohorts) if chosen_node_ids else {}
 
-        # Grouped hierarchy / drill-down expansions for explicit targets ('各代表处', '什么产品', etc.)!
+        # Grouped hierarchy / drill-down expansions ONLY for explicit drill targets ('各代表处', '什么产品', etc.)!
         existing_kinds = {n['kind'] for n in hydrated_nodes.values()}
-        missing_hint_kinds = sorted(hinted_kinds - existing_kinds)
         hierarchy_expansions: list[dict[str, Any]] = []
-        expansion_kinds = sorted(drill_kinds | set(missing_hint_kinds))
+        expansion_kinds = sorted(drill_kinds)
+        seed_anchor_ids = [
+            nid for nid in sorted(set(chosen_by_slot.values()))
+            if nid in hydrated_nodes and int((hydrated_nodes[nid]).get('degree') or 0) <= hub_degree_limit
+        ]
         if expansion_kinds and hydrated_nodes and hasattr(retriever.index, 'expand_kind_from_anchors'):
-            # Prefer expanding from non-hub anchors first, then bridges/hubs if none matched.
             non_hub_anchors = [
                 nid for nid in sorted(hydrated_nodes)
                 if int((hydrated_nodes[nid]).get('degree') or 0) <= hub_degree_limit
             ]
             raw_exps = retriever.index.expand_kind_from_anchors(
-                non_hub_anchors or list(hydrated_nodes.keys()),
+                seed_anchor_ids or non_hub_anchors or list(hydrated_nodes.keys()),
                 expansion_kinds,
                 scopes=cohorts,
                 sample_limit=6,
             )
-            if not raw_exps and non_hub_anchors and len(non_hub_anchors) < len(hydrated_nodes):
-                raw_exps = retriever.index.expand_kind_from_anchors(
-                    list(hydrated_nodes.keys()),
-                    expansion_kinds,
+            covered_exp_kinds = {exp['target_kind'] for exp in raw_exps}
+            rem_exp_kinds = [tk for tk in expansion_kinds if tk not in covered_exp_kinds]
+            if rem_exp_kinds:
+                fallback_pool = non_hub_anchors if (seed_anchor_ids and len(seed_anchor_ids) < len(non_hub_anchors)) else list(hydrated_nodes.keys())
+                raw_exps.extend(retriever.index.expand_kind_from_anchors(
+                    fallback_pool,
+                    rem_exp_kinds,
                     scopes=cohorts,
                     sample_limit=6,
-                )
-            seen_exp_kind: set[str] = set()
+                ))
+                covered_exp_kinds = {exp['target_kind'] for exp in raw_exps}
+                rem_exp_kinds = [tk for tk in expansion_kinds if tk not in covered_exp_kinds]
+                if rem_exp_kinds and fallback_pool != list(hydrated_nodes.keys()):
+                    raw_exps.extend(retriever.index.expand_kind_from_anchors(
+                        list(hydrated_nodes.keys()),
+                        rem_exp_kinds,
+                        scopes=cohorts,
+                        sample_limit=6,
+                    ))
+
+            # Downgrade relation descriptions that describe dimension slicing/filtering rather than organizational containment.
+            adjusted_exps: list[tuple[int, dict[str, Any]]] = []
             for exp in raw_exps:
+                tier = int(exp.get('hierarchy_tier') or (2 if exp.get('is_hierarchy') else 0))
+                if tier == 1:
+                    rdesc = relation_descs.get(exp['relation'], '')
+                    if any(w in rdesc for w in ('筛选', '分组', '统计', '汇总', '切片')) and not any(
+                        w in rdesc for w in ('下辖', '下属', '包含', '隶属', '上级', '下级')
+                    ):
+                        tier = 0
+                adjusted_exps.append((tier, exp))
+            adjusted_exps.sort(key=lambda pair: (-pair[0], -int(pair[1]['total_count']), pair[1]['from_entity'], pair[1]['target_kind']))
+
+            winning_axis: dict[str, tuple[int, str]] = {}
+            seen_anchor_tk: set[tuple[str, str]] = set()
+            chosen_anchor_set = set(chosen_by_slot.values())
+            for tier, exp in adjusted_exps:
                 tkind = exp['target_kind']
-                if tkind in seen_exp_kind:
-                    continue
-                seen_exp_kind.add(tkind)
-                from_node = hydrated_nodes.get(exp['from_entity']) or {}
-                clean_rel = clean_type_name(exp['relation'])
                 clean_tk = clean_type_name(tkind)
+                from_node = hydrated_nodes.get(exp['from_entity']) or {}
+                from_kind = clean_type_name(from_node.get('kind'))
+                if clean_tk not in winning_axis:
+                    winning_axis[clean_tk] = (tier, from_kind)
+                elif (tier, from_kind) != winning_axis[clean_tk]:
+                    continue
+                if (exp['from_entity'], clean_tk) in seen_anchor_tk:
+                    continue
+                seen_anchor_tk.add((exp['from_entity'], clean_tk))
+                clean_rel = clean_type_name(exp['relation'])
+                # When expanding off an unscoped global fact/metric dimension axis while other filter anchors exist,
+                # suppress unfiltered global instance samples (e.g. foreign offices under a regional query) to prevent pollution!
+                has_other_filters = bool(chosen_anchor_set - {exp['from_entity']})
+                unscoped_global_axis = (tier == 0 and has_other_filters and int(exp['total_count']) > 8)
                 hierarchy_expansions.append({
                     'from_entity': exp['from_entity'],
                     'from_name': from_node.get('display_name') or exp['from_entity'],
-                    'from_kind': clean_type_name(from_node.get('kind')),
+                    'from_kind': from_kind,
                     'relation': clean_rel,
                     'relation_label': relation_labels.get(exp['relation'], relation_labels.get(clean_rel, clean_rel)),
                     'target_kind': clean_tk,
                     'target_kind_label': entity_labels.get(tkind, entity_labels.get(clean_tk, clean_tk)),
                     'total_count': exp['total_count'],
-                    'samples': exp['samples'],
+                    'scoped_to_anchors': not unscoped_global_axis,
+                    'samples': [] if unscoped_global_axis else exp['samples'],
                 })
 
-        # Keep up to 1-2 representative edges for unrepresented hinted kinds (e.g. Q#102 'product') without bloat.
-        if missing_hint_kinds and hydrated_nodes and len(hydrated_nodes) < max_nodes and len(hydrated_edges) < max_edges:
-            samples = retriever.index.sample_neighbors_by_kind(
-                list(hydrated_nodes.keys()),
-                missing_hint_kinds,
-                scopes=cohorts,
-                limit_per_kind=2,
+        # Attach at most 1 representative node ONLY for small-cardinality explicit drill kinds (e.g. '什么产品')
+        # that are not already covered by a scoped hierarchy expansion or a large global dimension table.
+        exp_by_clean_kind: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for exp in hierarchy_expansions:
+            exp_by_clean_kind[exp['target_kind']].append(exp)
+        small_drill_kinds = [
+            tk for tk in sorted(drill_kinds - existing_kinds)
+            if not exp_by_clean_kind.get(clean_type_name(tk))
+            or (
+                all(e.get('scoped_to_anchors', True) and int(e['total_count']) <= 8 for e in exp_by_clean_kind[clean_type_name(tk)])
+                and clean_type_name(tk) not in {clean_type_name(k) for k in existing_kinds}
+                and len(exp_by_clean_kind[clean_type_name(tk)][0].get('samples') or ()) <= 2
             )
+        ]
+        if small_drill_kinds and hydrated_nodes and len(hydrated_nodes) < max_nodes and len(hydrated_edges) < max_edges:
+            samples = retriever.index.sample_neighbors_by_kind(
+                seed_anchor_ids or list(hydrated_nodes.keys()),
+                small_drill_kinds,
+                scopes=cohorts,
+                limit_per_kind=1,
+            )
+            if not samples and seed_anchor_ids and len(seed_anchor_ids) < len(hydrated_nodes):
+                samples = retriever.index.sample_neighbors_by_kind(
+                    list(hydrated_nodes.keys()),
+                    small_drill_kinds,
+                    scopes=cohorts,
+                    limit_per_kind=1,
+                )
             extra_eids = []
             extra_nids: set[str] = set()
             for sample in samples:
@@ -1493,11 +2015,30 @@ def retrieve_semantic_subgraph(
                 if extra_nids:
                     hydrated_nodes.update(retriever.index.load_authorized_nodes(extra_nids, scopes=cohorts))
 
-        if len(hydrated_nodes) > max_nodes:
-            truncation_reasons.add('max_nodes_reached')
         if len(hydrated_edges) > max_edges:
+            hydrated_edges.sort(key=lambda e: (0 if e['id'] in plan_edges_raw else 1, e['id']))
             hydrated_edges = hydrated_edges[:max_edges]
             truncation_reasons.add('max_edges_reached')
+        if len(hydrated_nodes) > max_nodes:
+            edge_endpoints = {nid for e in hydrated_edges for nid in (e['source'], e['target'])}
+            seed_anchor_set = set(chosen_by_slot.values())
+            prioritized_nids = sorted(
+                hydrated_nodes,
+                key=lambda nid: (
+                    0 if (nid in seed_anchor_set and nid in edge_endpoints) else
+                    1 if nid in seed_anchor_set else
+                    2 if nid in bridge_node_ids else
+                    3 if nid in edge_endpoints else 4,
+                    nid,
+                ),
+            )[:max_nodes]
+            keep_nids = set(prioritized_nids)
+            hydrated_nodes = {nid: hydrated_nodes[nid] for nid in prioritized_nids}
+            hydrated_edges = [
+                e for e in hydrated_edges
+                if e['source'] in keep_nids and e['target'] in keep_nids
+            ]
+            truncation_reasons.add('max_nodes_reached')
 
         slots_by_node: dict[str, list[str]] = defaultdict(list)
         conf_by_node: dict[str, str] = {}
@@ -1513,7 +2054,9 @@ def retrieve_semantic_subgraph(
                 cand_obj = next((c for c in active_slots[si]['candidates'] if c['node_id'] == nid), None)
                 if cand_obj:
                     conf_by_node[nid] = cand_obj['match_confidence']
-                    if cand_obj['lex_rank'] is None and cand_obj['vec_score'] is not None:
+                    if cand_obj['match_confidence'] == 'approximate' or (
+                        cand_obj['lex_rank'] is None and cand_obj['vec_score'] is not None
+                    ):
                         approx_matches.append({
                             'slot': slot_surface,
                             'matched_entity': cand_obj['display_name'],
@@ -1532,10 +2075,14 @@ def retrieve_semantic_subgraph(
             node['is_bridge'] = nid in bridge_node_ids
             output_nodes.append(node)
 
-        for edge in hydrated_edges:
+        hydrated_edges_out: list[dict[str, Any]] = []
+        for raw_edge in hydrated_edges:
+            edge = dict(raw_edge)
             clean_r = clean_type_name(edge['relation'])
             edge['relation_clean'] = clean_r
             edge['relation_label'] = relation_labels.get(edge['relation'], relation_labels.get(clean_r, clean_r))
+            hydrated_edges_out.append(edge)
+        hydrated_edges = hydrated_edges_out
 
         components = _connected_components(list(hydrated_nodes.keys()), hydrated_edges)
         main_component = set(components[0]) if components else set()
@@ -1561,11 +2108,24 @@ def retrieve_semantic_subgraph(
             output_nodes,
             hydrated_edges,
             total_connected_slots=len(connected_slots),
+            total_query_slots=len(active_slots),
             entity_labels=entity_labels,
             relation_labels=relation_labels,
-        )
+        ) if include_data_bindings else []
 
-        # Build clean minimal entity & relation views (ZERO __def_ suffixes!).
+        if not include_data_bindings:
+            for node in output_nodes:
+                node.pop('source_tables', None)
+                node.pop('observations', None)
+            for edge in hydrated_edges:
+                edge.pop('source_tables', None)
+                edge.pop('observations', None)
+
+        # Build compact entity & relation views with definition-variant suffixes stripped and bounded descriptions.
+        def _bounded_desc(raw_text: str) -> str:
+            txt = raw_text.strip()
+            return (txt[:509] + '…') if len(txt) > 512 else txt
+
         minimal_entities = [
             {
                 'id': n['id'],
@@ -1576,7 +2136,7 @@ def retrieve_semantic_subgraph(
                 'role': 'anchor' if n['is_seed'] else ('bridge' if n['is_bridge'] else 'expansion'),
                 'matched_slots': n['matched_slots'],
                 'match_confidence': conf_by_node.get(n['id']) or ('bridge' if n['is_bridge'] else 'expansion'),
-                **({'description': (n.get('description') or entity_descs.get(n['kind']) or '').strip()}
+                **({'description': _bounded_desc(n.get('description') or entity_descs.get(n['kind']) or '')}
                    if (n.get('description') or entity_descs.get(n['kind'])) else {}),
             }
             for n in output_nodes
@@ -1585,6 +2145,11 @@ def retrieve_semantic_subgraph(
         role_order = {'anchor': 0, 'bridge': 1, 'expansion': 2}
         minimal_entities.sort(key=lambda e: (role_order.get(e['role'], 3), e['name']))
 
+        core_node_ids = seed_ids | bridge_node_ids
+        ordered_edges = sorted(
+            hydrated_edges,
+            key=lambda e: (0 if (e['source'] in core_node_ids and e['target'] in core_node_ids) else 1, e['id']),
+        )
         node_name_map = {n['id']: (n.get('display_name') or n['id']) for n in output_nodes}
         minimal_relations = [
             {
@@ -1597,7 +2162,7 @@ def retrieve_semantic_subgraph(
                 'target_name': node_name_map.get(e['target'], e['target']),
                 **({'raw_relation': e['relation']} if include_debug and e['relation'] != e['relation_clean'] else {}),
             }
-            for e in hydrated_edges
+            for e in ordered_edges
         ]
 
         pack: dict[str, Any] = {
@@ -1623,11 +2188,12 @@ def retrieve_semantic_subgraph(
                     clean_type_name(hydrated_nodes[nid]['kind']),
                     entity_labels.get(hydrated_nodes[nid]['kind'], clean_type_name(hydrated_nodes[nid]['kind'])),
                     hydrated_nodes[nid].get('display_name') or nid,
+                    nid,
                 )
                 for si, nid in chosen_by_slot.items()
                 if nid in hydrated_nodes
             },
-            '_top_table': related_tables_full[0]['table'] if related_tables_full else '',
+            '_top_table': related_tables_full[0]['table'] if (include_data_bindings and related_tables_full) else '',
         }
         pack['narrative'] = _render_narrative(pack)
         hydrated_candidates.append(pack)
@@ -1672,24 +2238,25 @@ def retrieve_semantic_subgraph(
         base = hydrated_candidates[0]
         base_kinds = base['_slot_kinds']
         base_table = base['_top_table']
-        diff_slots: list[str] = []
+        diff_slots: list[tuple[str, str]] = []
         for alt in hydrated_candidates[1:]:
             diffs = []
-            for slot_name, (ak, albl, aname) in alt['_slot_kinds'].items():
-                bk, blbl, bname = base_kinds.get(slot_name, ('', '', ''))
+            for slot_name, (ak, albl, aname, aid) in alt['_slot_kinds'].items():
+                bk, blbl, bname, bid = base_kinds.get(slot_name, ('', '', '', ''))
                 if ak != bk:
-                    diff_slots.append(slot_name)
                     alt_desc = f'{albl}({ak})' if albl != ak else ak
                     base_desc = f'{blbl}({bk})' if blbl != bk else bk
+                    diff_slots.append((slot_name, f'按【{base_desc}】解释'))
                     diffs.append(f'将「{slot_name}」按【{alt_desc}】解释（主方案按【{base_desc}】）')
-            if not diffs and alt['_top_table'] and alt['_top_table'] != base_table:
+                elif aid != bid and aname != bname:
+                    diff_slots.append((slot_name, f'解释为「{bname}」'))
+                    diffs.append(f'将「{slot_name}」解释为「{aname}」（主方案为「{bname}」）')
+            if include_data_bindings and not diffs and alt['_top_table'] and alt['_top_table'] != base_table:
                 diffs.append(f"主要数据表落于 {alt['_top_table']}")
             alt['difference_note'] = '；'.join(diffs) or '备选连通方案'
         if diff_slots:
-            uniq_slot = diff_slots[0]
-            bk, blbl, _ = base_kinds[uniq_slot]
-            bdesc = f'{blbl}({bk})' if blbl != bk else bk
-            base['difference_note'] = f'推荐方案：将「{uniq_slot}」按【{bdesc}】解释'
+            uniq_slot, base_explain = diff_slots[0]
+            base['difference_note'] = f'推荐方案：将「{uniq_slot}」{base_explain}'
     for cand in hydrated_candidates:
         cand.pop('_slot_kinds', None)
         cand.pop('_top_table', None)
@@ -1721,8 +2288,12 @@ def retrieve_semantic_subgraph(
             ],
         })
 
-    markdown_context = _render_markdown_context(query, hydrated_candidates, include_data_bindings=include_data_bindings)
-    yaml_context = _render_yaml_context(query, hydrated_candidates, include_data_bindings=include_data_bindings)
+    markdown_context = _render_markdown_context(
+        query, hydrated_candidates, include_data_bindings=include_data_bindings, selection=selection,
+    )
+    yaml_context = _render_yaml_context(
+        query, hydrated_candidates, include_data_bindings=include_data_bindings, selection=selection,
+    )
 
     return {
         'query': query,

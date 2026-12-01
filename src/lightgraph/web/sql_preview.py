@@ -53,7 +53,15 @@ def _catalogs(context):
 def _sql_result(text, catalogs):
     """Parse locally and check physical names against this projection, without executing SQL."""
     try:
-        value = json.loads(text)
+        cleaned = (text or '').strip()
+        if cleaned.startswith('```'):
+            lines = cleaned.splitlines()
+            if lines and lines[0].startswith('```'):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == '```':
+                lines = lines[:-1]
+            cleaned = '\n'.join(lines).strip()
+        value = json.loads(cleaned)
         if isinstance(value.get('missing'), str) and value['missing'].strip() and 'sql' not in value:
             return {'status': 'insufficient_context', 'reason': value['missing'].strip()[:512]}
         sql = value['sql'].strip()
@@ -146,4 +154,5 @@ def draft_sql(config, context, key=None):
         finally:
             closer = threading.Thread(target=runtime.close, daemon=True)
             closer.start()
-            closer.join(timeout=max(0, min(5, deadline - time.monotonic())))
+            # Always wait a bounded grace period (up to 5s) before TemporaryDirectory cleans up dsh_home/cwd!
+            closer.join(timeout=5.0)

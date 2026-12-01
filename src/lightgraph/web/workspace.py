@@ -525,6 +525,9 @@ class Workspace:
                 if not document_targets(document, file.get("inactive_targets", [])):
                     validate_rebinding(self, project_id, document)
                     reactivate = True
+            else:
+                from .document_tables import validate_assignment
+                validate_assignment(self, project_id, config, load_document(path, text=updated.decode()))
             file.update(purpose=purpose, scope=binding, size=len(updated), binding_origin="explicit")
             if reactivate:
                 if file["relative_path"] not in config["documents"]:

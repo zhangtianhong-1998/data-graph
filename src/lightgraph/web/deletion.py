@@ -394,16 +394,79 @@ def delete_input(workspace, pid, *, fid=None, sid=None, table=None):
             'project': project, 'config': clean}
 
 
+def _local_file_tables(workspace, pid, source):
+    """Read local CSV/Excel column declarations directly without touching any database."""
+    sid = source['id']
+    path = workspace._path(pid, source['path'])
+    schema = source.get('schema_name', 'public')
+    allowed_tables = list(source.get('allowed_tables') or []) or None
+    allowed_columns = dict(source.get('allowed_columns') or {}) or None
+    if source['kind'] == 'csv_file':
+        from ..sources.csv import CSVSource
+        with CSVSource(
+            path,
+            source_id=sid,
+            schema_name=schema,
+            table_name=source.get('table_name') or Path(source['path']).stem,
+            encoding=source.get('encoding', 'utf-8'),
+            delimiter=source.get('delimiter', ','),
+            header=source.get('header', True),
+            header_row=source.get('header_row', 1),
+            columns=source.get('columns'),
+            null_values=list(source.get('null_values') or ['']),
+            type_inference=source.get('type_inference', 'text'),
+            metadata_only=True,
+            allowed_tables=allowed_tables,
+            allowed_columns=allowed_columns,
+        ) as adapter:
+            return list(adapter.describe())
+    if source['kind'] == 'excel_workbook':
+        from ..sources.excel import ExcelSource
+        with ExcelSource(
+            path,
+            source_id=sid,
+            schema_name=schema,
+            metadata_only=True,
+            header_row=source.get('header_row', 1),
+            include_hidden=source.get('include_hidden', False),
+            allowed_tables=allowed_tables,
+            allowed_columns=allowed_columns,
+        ) as adapter:
+            return list(adapter.describe())
+    return None
+
+
 def validate_rebinding(workspace, pid, document):
-    """Reactivate only when all document/section targets are known to exist."""
+    """Reactivate or rebind only when all document/section targets are known to exist."""
     from ..documents.core import DocumentCorpus
     declared, trusted = _cached(workspace, pid)
-    sources = {s['id'] for s in workspace.get_config(pid)['sources']}
+    cfg = workspace.get_config(pid)
+    source_list = cfg.get('sources') or []
+    sources = {s['id'] for s in source_list}
     scopes = [document.scope, *(s.scope for s in document.sections if s.scope)]
     for scope in scopes:
         if not set(scope.source_ids) <= sources:
             raise LightGraphError('invalid_document_source_binding')
     if declared and trusted >= sources:
         DocumentCorpus([document]).bind_catalog(declared.tables)
-    elif any(scope.tables or scope.columns for scope in scopes):
-        raise LightGraphError('document_binding_requires_metadata')
+        return
+    if not any(scope.tables or scope.columns for scope in scopes):
+        return
+    cached_by_sid = {}
+    if declared:
+        for tbl in declared.tables:
+            if tbl.source_id in trusted:
+                cached_by_sid.setdefault(tbl.source_id, []).append(tbl)
+    assembled_tables = []
+    for src in source_list:
+        sid = src['id']
+        if sid in cached_by_sid:
+            assembled_tables.extend(cached_by_sid[sid])
+        elif src.get('kind') in {'csv_file', 'excel_workbook'}:
+            local_tbls = _local_file_tables(workspace, pid, src)
+            if local_tbls is None:
+                raise LightGraphError('document_binding_requires_metadata')
+            assembled_tables.extend(local_tbls)
+        else:
+            raise LightGraphError('document_binding_requires_metadata')
+    DocumentCorpus([document]).bind_catalog(assembled_tables)

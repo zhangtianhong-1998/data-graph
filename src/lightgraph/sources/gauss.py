@@ -311,9 +311,14 @@ class GaussSource(SourceAdapter):
             cursor.execute("SELECT a.attname, pg_catalog.col_description(c.oid, a.attnum), a.attnum, EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype='p' AND a.attnum=ANY(k.conkey)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE n.nspname=%s AND c.relname=%s AND a.attnum>0 AND NOT a.attisdropped", (schema, table))
             annotation_rows = [tuple(catalog_value(value) for value in row) for row in cursor.fetchall()]
             annotations = {r[0]: (r[1] or "", catalog_bool(r[3])) for r in annotation_rows}
+            raw_pk_cols = {r[0] for r in annotation_rows if catalog_bool(r[3])}
+            visible_cols = {c.name for c in columns}
+            pk_complete = bool(raw_pk_cols) and (raw_pk_cols <= visible_cols)
             attribute_maps[name] = {int(r[2]): r[0] for r in annotation_rows}
             for column in columns:
-                column.comment, column.primary_key = annotations.get(column.name, ("", False))
+                comment, is_pk = annotations.get(column.name, ("", False))
+                column.comment = comment
+                column.primary_key = bool(is_pk and pk_complete)
                 if len(column.comment.encode("utf-8")) > self.limits.max_batch_bytes:
                     raise LightGraphError("metadata_size_limit")
             self.stats.catalog_queries += 1
@@ -393,8 +398,13 @@ class GaussSource(SourceAdapter):
             schema, table = name.split(".")
             cols = columns_by_table[name]
             anns = annotations_by_table[name]
+            raw_pk_cols = {col_name for col_name, (_, is_pk) in anns.items() if is_pk}
+            visible_cols = {c.name for c in cols}
+            pk_complete = bool(raw_pk_cols) and (raw_pk_cols <= visible_cols)
             for column in cols:
-                column.comment, column.primary_key = anns.get(column.name, ("", False))
+                comment, is_pk = anns.get(column.name, ("", False))
+                column.comment = comment
+                column.primary_key = bool(is_pk and pk_complete)
                 if len(column.comment.encode("utf-8")) > self.limits.max_batch_bytes:
                     raise LightGraphError("metadata_size_limit")
             tables.append(TableSpec(source_id=self.source_id, schema=schema, name=table, columns=cols,
@@ -439,6 +449,11 @@ class GaussSource(SourceAdapter):
             name, kind, local_keys, remote_keys, remote_schema, remote_table = (catalog_value(value) for value in row)
             local = [attribute_maps[table.qualified_name].get(i) for i in numbers(local_keys)]
             if not local or any(c not in table.column_names for c in local):
+                if kind == "p" and local:
+                    partial_names = set(local)
+                    for col_spec in table.columns:
+                        if col_spec.name in partial_names:
+                            col_spec.primary_key = False
                 continue
             if kind in ("p", "u"):
                 table.unique_keys.append(local)

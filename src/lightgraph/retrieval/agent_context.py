@@ -40,7 +40,7 @@ def agent_context(answer, *, version=None, sources=()):
     context = {
         'format': 'lightgraph.agent-context.v1', 'graph_version': version,
         'question': answer.get('query', ''), 'access_scopes': answer.get('scopes', []),
-        'selection': plan.get('business_context'),
+        'selection': plan['business_context'] if 'business_context' in plan else answer.get('business_context'),
         'intent': plan.get('intent'), 'unresolved': plan.get('unresolved', []),
         'grouping': _fields(answer.get('grouping') or {}, ('subject', 'axis', 'filters', 'grouping_applicability')),
         'unverified_conditions': plan.get('unverified_predicates', []),
@@ -59,7 +59,8 @@ def agent_context(answer, *, version=None, sources=()):
     }
     # Separate budgets keep a large entity list from crowding out paths and physical mappings.
     remaining = dict(nodes=12000, edges=12000, bindings=_BINDING_BYTES, paths=8000, joint_witnesses=6000,
-                     source_passages=3600, type_definitions=6000, bridge_nodes=6000, hierarchy_items=6000)
+                     source_passages=3600, type_definitions=6000, bridge_nodes=6000, hierarchy_items=6000,
+                     subgraphs=16000, related_tables=8000)
 
     tokens = {section: max(1, limit // 2) for section, limit in remaining.items()}
 
@@ -140,7 +141,12 @@ def agent_context(answer, *, version=None, sources=()):
             if edge.get('source') not in node_ids or edge.get('target') not in node_ids:
                 context['truncated'] = True
                 continue
-            row = _fields(edge, ('id', 'source', 'relation', 'target', 'qualifiers', 'source_tables', 'evidence_refs'))
+            edge_fields = (
+                ('id', 'source', 'relation', 'target', 'qualifiers', 'evidence_refs')
+                if answer.get('include_data_bindings') is False
+                else ('id', 'source', 'relation', 'target', 'qualifiers', 'source_tables', 'evidence_refs')
+            )
+            row = _fields(edge, edge_fields)
             if add('edges', {'part': label, **row}):
                 edge_ids.add(edge['id'])
                 supported.append(edge)
@@ -198,14 +204,20 @@ def agent_context(answer, *, version=None, sources=()):
         if bridge['node_id'] not in node_ids:
             context['truncated'] = True
             continue
-        for group in bridge.get('path_groups', []):
-            slots = {slot: [s['edge_id'] for s in steps] for slot, steps in group['paths_by_slot'].items()}
-            if any(eid not in edge_ids for ids in slots.values() for eid in ids):
-                context['truncated'] = True
-                continue
-            add('bridge_nodes', {**_fields(bridge, ('node_id', 'bridge_role')),
-                                 **_fields(group, ('context_status', 'business_context', 'path_semantics')),
-                                 'observed_path': False, 'edge_ids_by_slot': slots})
+        path_groups = bridge.get('path_groups')
+        if path_groups:
+            for group in path_groups:
+                slots = {slot: [s['edge_id'] for s in steps] for slot, steps in group['paths_by_slot'].items()}
+                if any(eid not in edge_ids for ids in slots.values() for eid in ids):
+                    context['truncated'] = True
+                    continue
+                add('bridge_nodes', {**_fields(bridge, ('node_id', 'bridge_role')),
+                                     **_fields(group, ('context_status', 'business_context', 'path_semantics')),
+                                     'observed_path': False, 'edge_ids_by_slot': slots})
+        else:
+            add('bridge_nodes', _fields(
+                bridge, ('node_id', 'kind', 'display_name', 'bridge_role', 'matched_slots', 'path_semantics'),
+            ))
     hierarchy = answer.get('hierarchy')
     if hierarchy is not None:
         direct = _fields(hierarchy, ('status', 'direction', 'anchor_id'))
@@ -234,25 +246,70 @@ def agent_context(answer, *, version=None, sources=()):
     if answer.get('type_definitions'):
         context['type_definitions'] = []
         for definition in answer['type_definitions']:
+            if answer.get('include_data_bindings') is False and isinstance(definition.get('example_binding'), dict):
+                definition = {
+                    **definition,
+                    'example_binding': _fields(definition['example_binding'], ('node_id', 'edge_id', 'business_context')),
+                }
             if not add('type_definitions', definition):
                 binding = _fields(definition['example_binding'], ('node_id', 'edge_id', 'business_context'))
                 add('type_definitions', {**_fields(definition, ('source', 'category', 'type', 'text_match')),
                     'description': definition['description'][:384], 'projection': 'excerpt', 'example_binding': binding})
+    passage_fields = (
+        ('excerpt', 'node_id', 'edge_id', 'field', 'property', 'observation_id', 'evidence_refs')
+        if answer.get('include_data_bindings') is False
+        else ('excerpt', 'node_id', 'edge_id', 'field', 'property', 'observation_id', 'source_tables', 'evidence_refs')
+    )
     for passage in partial.get('passages', []):
-        add('source_passages', _fields(passage, ('excerpt', 'node_id', 'edge_id', 'field', 'property', 'observation_id', 'source_tables', 'evidence_refs')))
+        add('source_passages', _fields(passage, passage_fields))
     if answer.get('subgraph'):
-        context['subgraph'] = _fields(answer['subgraph'], (
+        sub_meta = _fields(answer['subgraph'], (
             'status', 'connectivity', 'connected_slots', 'unconnected_slots',
-            'query_modifiers', 'unresolved_terms', 'requested_kinds', 'candidate_count', 'pruned',
+            'query_modifiers', 'unresolved_terms', 'requested_kinds',
+            'selected_anchors', 'hierarchy_expansions', 'candidate_count', 'pruned',
         ))
+        visible_bridges = [
+            rec for rec in (answer['subgraph'].get('bridges') or ())
+            if set(rec.get('edge_ids') or ()) <= edge_ids and set(rec.get('endpoints') or ()) <= node_ids
+        ]
+        if visible_bridges:
+            sub_meta['bridges'] = visible_bridges
+        context['subgraph'] = sub_meta
     if answer.get('subgraphs'):
-        context['subgraphs'] = answer['subgraphs'][:5]
+        context['subgraphs'] = []
+        for sg in answer['subgraphs'][:5]:
+            sg_copy = dict(sg)
+            if isinstance(sg_copy.get('narrative'), str) and len(sg_copy['narrative']) > 1200:
+                sg_copy['narrative'] = sg_copy['narrative'][:1199] + '…'
+                context['truncated'] = context['evidence_truncated'] = True
+            if isinstance(sg_copy.get('entities'), list):
+                trimmed_ents = []
+                for ent in sg_copy['entities']:
+                    ent_copy = dict(ent)
+                    desc = ent_copy.get('description')
+                    if isinstance(desc, str) and len(desc) > 240:
+                        ent_copy['description'] = desc[:239] + '…'
+                        context['truncated'] = context['evidence_truncated'] = True
+                    trimmed_ents.append(ent_copy)
+                sg_copy['entities'] = trimmed_ents
+            if 'data_bindings' in sg_copy and isinstance(sg_copy['data_bindings'], list):
+                sg_copy['data_bindings'] = sg_copy['data_bindings'][:4]
+            if not add('subgraphs', sg_copy):
+                slim_sg = {
+                    **sg_copy,
+                    'entities': [{k: v for k, v in e.items() if k != 'description'} for e in sg_copy.get('entities', ())],
+                    **({'data_bindings': sg_copy['data_bindings'][:2]} if 'data_bindings' in sg_copy else {}),
+                }
+                add('subgraphs', slim_sg)
     if answer.get('narrative'):
-        context['narrative'] = answer['narrative']
-    if answer.get('markdown_context'):
-        context['markdown_context'] = answer['markdown_context']
-    if answer.get('yaml_context'):
-        context['yaml_context'] = answer['yaml_context']
+        nar = str(answer['narrative'])
+        if len(nar) > 1200:
+            nar = nar[:1199] + '…'
+            context['truncated'] = context['evidence_truncated'] = True
+        context['narrative'] = nar
     if answer.get('include_data_bindings') is not False and answer.get('related_tables'):
-        context['related_tables'] = answer['related_tables'][:16]
+        context['related_tables'] = []
+        for tbl in answer['related_tables'][:16]:
+            if not add('related_tables', tbl):
+                break
     return context

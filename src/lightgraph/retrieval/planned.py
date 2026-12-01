@@ -69,6 +69,12 @@ def _available_context(retriever, request, scopes, plan, answer=None):
     cohorts = retriever.authorized_cohorts(scopes, plan['business_context'])
     bound = [slot for slot in plan['conditions'] if len(slot['candidates']) == 1]
     ids = [slot['candidates'][0]['node_id'] for slot in bound][:request.max_nodes]
+    if len(bound) > request.max_nodes:
+        context['truncated'] = True
+        answer['truncated'] = True
+        reasons = answer.setdefault('truncation_reasons', [])
+        if 'max_nodes_reached' not in reasons:
+            reasons.append('max_nodes_reached')
     nodes = retriever.index.load_authorized_nodes(ids, scopes=cohorts)
     for slot, nid in zip(bound, ids):
         node = nodes.get(nid)

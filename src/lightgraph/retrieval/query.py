@@ -6,6 +6,68 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from lightgraph.contracts import canonical
 
 
+_MAX_RETURNED_OBSERVATIONS = 64
+_MAX_ITEM_DESCRIPTION_CHARS = 4096
+
+
+def _bound_answer_payload(answer: dict) -> dict:
+    """Bound per-item observations and long concatenated descriptions so node budgets also bound payload bytes."""
+    from .path_evidence import evidence_preview
+
+    reasons = list(answer.get('truncation_reasons') or ())
+
+    def _add_reason(code: str) -> None:
+        answer['truncated'] = True
+        if code not in reasons:
+            reasons.append(code)
+
+    def _bound_items(items: list[dict], *, mark_partial: dict | None = None) -> None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            desc = item.get('description')
+            if isinstance(desc, str) and len(desc) > _MAX_ITEM_DESCRIPTION_CHARS:
+                item['description'] = desc[:_MAX_ITEM_DESCRIPTION_CHARS - 1] + '…'
+                item['description_truncated'] = True
+                if mark_partial is not None:
+                    mark_partial['truncated'] = True
+                _add_reason('description_truncated')
+            raw_obs = item.get('observations')
+            if isinstance(raw_obs, list) and raw_obs:
+                total_obs = len(raw_obs)
+                kept = raw_obs
+                if total_obs > _MAX_RETURNED_OBSERVATIONS:
+                    # Retain distinct source-table/identity witnesses first before capping at _MAX_RETURNED_OBSERVATIONS.
+                    prioritized: list[dict] = []
+                    overflow: list[dict] = []
+                    seen_keys: set[str] = set()
+                    for obs in raw_obs:
+                        prov = (obs.get('provenance') or {}) if isinstance(obs, dict) else {}
+                        sig = canonical([prov.get('source'), obs.get('source_identity') if isinstance(obs, dict) else None])
+                        if sig not in seen_keys and len(prioritized) < _MAX_RETURNED_OBSERVATIONS:
+                            seen_keys.add(sig)
+                            prioritized.append(obs)
+                        else:
+                            overflow.append(obs)
+                    kept = (prioritized + overflow)[:_MAX_RETURNED_OBSERVATIONS]
+                    item['total_observations'] = total_obs
+                    item['observations_truncated'] = True
+                    if mark_partial is not None:
+                        mark_partial['truncated'] = True
+                    _add_reason('max_observations_per_item_reached')
+                item['observations'] = [evidence_preview(o) if isinstance(o, dict) else o for o in kept]
+
+    _bound_items(answer.get('nodes') or [])
+    _bound_items(answer.get('edges') or [])
+    partial = answer.get('available_context')
+    if isinstance(partial, dict):
+        _bound_items(partial.get('nodes') or [], mark_partial=partial)
+        _bound_items(partial.get('edges') or [], mark_partial=partial)
+    if reasons:
+        answer['truncation_reasons'] = reasons
+    return answer
+
+
 class Condition(BaseModel):
     model_config = ConfigDict(extra='forbid')
     role: str | None = Field(default=None, min_length=1, max_length=120)
@@ -138,11 +200,18 @@ class RetrieveSubgraphRequest(BaseModel):
         answer = self._run(retriever, scopes)
         definitions = definitions_for_answer(retriever, answer, scopes, self)
         if definitions:
+            if self.mode == 'subgraph' and self.include_data_bindings is False:
+                for item in definitions:
+                    binding = item.get('example_binding')
+                    if isinstance(binding, dict):
+                        item['example_binding'] = {
+                            k: binding[k] for k in ('node_id', 'edge_id', 'business_context') if k in binding
+                        }
             answer['type_definitions'] = definitions
             partial = answer.get('available_context') or {}
             if partial.get('status') == 'no_confirmed_match' and any(d['text_match'] for d in definitions):
                 partial['status'] = 'definition_only'
-        return answer
+        return _bound_answer_payload(answer)
 
     def _run(self, retriever, scopes):
         if self.mode == 'subgraph':

@@ -28,6 +28,7 @@ agents.local.yaml
 
 # Project assets and generated web dependencies stay on this machine.
 /workspace/
+/outputs/
 node_modules/
 .vite/
 

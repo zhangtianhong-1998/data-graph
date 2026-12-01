@@ -57,7 +57,8 @@ def definitions_for_answer(retriever, answer, scopes, request, limit=24):
     if plan.get('scope_unresolved'):
         return []
     selection = plan.get('business_context', request.business_context)
-    allowed = json.dumps(sorted(retriever.authorized_cohorts(scopes, selection)))
+    permission_allowed = json.dumps(sorted(retriever.authorized_cohorts(scopes, None)))
+    selection_allowed = json.dumps(sorted(retriever.authorized_cohorts(scopes, selection)))
     anchors = defaultdict(list)
     partial = answer.get('available_context') or {}
     for section in (answer, partial):
@@ -68,7 +69,10 @@ def definitions_for_answer(retriever, answer, scopes, request, limit=24):
     # A definition hit is a schema reference. It never binds a query slot or
     # establishes an observation about an instance.
     terms = [gap['text'] for gap in plan.get('unbound_mentions', ()) if gap.get('text')]
-    lookup_text = request.mode == 'auto' or (request.mode == 'search' and request.field != 'name' and request.method != 'vector')
+    terms.extend(t for t in ((answer.get('subgraph') or {}).get('unresolved_terms') or ()) if t)
+    lookup_text = request.mode in {'auto', 'subgraph'} or (
+        request.mode == 'search' and request.field != 'name' and request.method != 'vector'
+    )
     if not anchors and not terms and lookup_text and request.query.strip():
         terms = [request.query]
     terms = list(dict.fromkeys(normalize_term(term) for term in terms if normalize_term(term)))
@@ -79,13 +83,15 @@ def definitions_for_answer(retriever, answer, scopes, request, limit=24):
         rows = conn.execute("""SELECT * FROM kg_type_definitions d
             WHERE NOT EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
                               WHERE g.value NOT IN (SELECT value FROM json_each(?)))
-            ORDER BY category, kind""", (allowed,))
+              AND EXISTS (SELECT 1 FROM json_each(d.required_cohorts) g
+                          WHERE g.value IN (SELECT value FROM json_each(?)))
+            ORDER BY category, kind""", (permission_allowed, selection_allowed))
         for row in rows:
             key = (row['category'], row['kind'])
             by_text = any(term in row['normalized'] for term in terms)
             if key not in anchors and not by_text:
                 continue
-            example = _example(index, conn, *key, allowed, anchors[key])
+            example = _example(index, conn, *key, selection_allowed, anchors[key])
             if example is None or not example['observation']:
                 continue
             if len(results) == limit:

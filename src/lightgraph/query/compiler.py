@@ -204,7 +204,8 @@ class QueryCompiler:
         populated = " OR ".join(f"s.{c} IS NOT NULL" for c in sc)
         join = " AND ".join(f"s.{a} = t.{b}" for a, b in zip(sc, tc))
         binding_alias = "_lg_bindings"
-        while binding_alias in target_columns: binding_alias = "_" + binding_alias
+        folded_targets = {col.casefold() for col in target_columns}
+        while binding_alias.casefold() in folded_targets: binding_alias = "_" + binding_alias
         binding_count = "t." + self.ident(binding_alias)
         sql = f"""SELECT COUNT(*) AS source_ref_tuples,
           COALESCE(SUM(CASE WHEN {missing} THEN 1 ELSE 0 END), 0) AS null_refs,
